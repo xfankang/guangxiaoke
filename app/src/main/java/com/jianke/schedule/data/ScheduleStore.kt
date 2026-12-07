@@ -12,6 +12,9 @@ object ScheduleStore {
     private const val FILE_NAME = "schedule.json"
     private const val DEBUG_DIR = "import_debug"
 
+    /** 调试 dump 的文件名白名单（防止路径穿越）。 */
+    private val SAFE_FILE_NAME = Regex("[A-Za-z0-9._-]+")
+
     private fun file(context: Context): File = File(context.filesDir, FILE_NAME)
 
     fun save(context: Context, schedule: Schedule) {
@@ -47,7 +50,7 @@ object ScheduleStore {
 
     /** 把抓取到的原始内容落盘，方便排查解析问题。 */
     fun saveDebugDump(context: Context, name: String, content: String): File {
-        require(name.matches(Regex("[A-Za-z0-9._-]+"))) { "Invalid debug file name" }
+        require(name.matches(SAFE_FILE_NAME)) { "Invalid debug file name" }
         val f = File(debugDir(context), name)
         writeAtomically(f, content)
         return f

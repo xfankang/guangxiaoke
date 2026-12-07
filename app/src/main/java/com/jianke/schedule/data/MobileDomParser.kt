@@ -38,17 +38,19 @@ object MobileDomParser {
                 if (lines.isEmpty()) continue
                 val name = lines.first()
                 if (name.length < 2) continue
-                val start = cell.optString("q").toIntOrNull()?.takeIf { it in 1..15 }
-                    ?: (k * perRow + 1)
+                // 起始节次必须夹在可存储范围内：缺 data-qsj 时按「行号 × 每行小节数」推算，
+                // 行数多的脏页面能推出 20 节以上；落盘后 decode 会拒收，课程就静默消失了。
+                val start = (cell.optString("q").toIntOrNull()?.takeIf { it in 1..15 }
+                    ?: (k * perRow + 1)).coerceIn(1, MAX_PERIOD)
                 val span = periodSpanOf(cell.optDouble("h", 0.0), unit, perRow)
                 out.add(
                     Course(
                         name = name,
                         teacher = "",
                         room = lines.drop(1).firstOrNull().orEmpty(),
-                        dayOfWeek = j + 1,
+                        dayOfWeek = (j + 1).coerceIn(1, 7),
                         startPeriod = start,
-                        endPeriod = (start + span - 1).coerceAtMost(MAX_PERIOD),
+                        endPeriod = (start + span - 1).coerceIn(start, MAX_PERIOD),
                         weeks = emptyList(),
                         weeksText = "",
                         color = parseColor(cell.optString("col")),
@@ -83,17 +85,21 @@ object MobileDomParser {
             val name = lines.first()
             if (name.length < 2) continue
             // 没有 data-qsj 时按行号推：一行 2 小节的话，第 p 行起始小节 = p*2+1
-            val start = c.optString("q").toIntOrNull()?.takeIf { it in 1..15 }
-                ?: (c.optInt("p") * perRow + 1)
+            val start = (c.optString("q").toIntOrNull()?.takeIf { it in 1..15 }
+                ?: (c.optInt("p") * perRow + 1)).coerceIn(1, MAX_PERIOD)
             val span = periodSpanOf(c.optDouble("h", 0.0), effectiveUnit, perRow)
             out.add(
                 Course(
                     name = name,
                     teacher = "",
                     room = lines.drop(1).firstOrNull().orEmpty(),
-                    dayOfWeek = c.optInt("d") + 1,
+                    // 与 parseFullScan 同口径夹取：两个解析器对同一份脏输入必须给出一致的
+                    // 星期，否则接口校验的页面基准会整体错位、白白退回慢速扫描
+                    dayOfWeek = (c.optInt("d") + 1).coerceIn(1, 7),
                     startPeriod = start,
-                    endPeriod = (start + span - 1).coerceAtMost(MAX_PERIOD),
+                    // 上界同时受 start 约束：否则 start > 20 时会算出 end < start，
+                    // decode 的「end in start..20」校验会把整门课判为非法
+                    endPeriod = (start + span - 1).coerceIn(start, MAX_PERIOD),
                     weeks = emptyList(),
                     weeksText = "",
                     color = parseColor(c.optString("col")),
@@ -257,6 +263,9 @@ object MobileDomParser {
 
     private const val DEFAULT_UNIT = 50.0
 
+    /** rgb(r, g, b) 提取；每格都要解析一次，正则只编译一次。 */
+    private val RGB_TRIPLE = Regex("([0-9]{1,3})\\s*,\\s*([0-9]{1,3})\\s*,\\s*([0-9]{1,3})")
+
     /**
      * 结束节次的统一上限，与存储层（ScheduleCodec 按 1~20 校验）保持一致。
      * 格子高度换算最坏能算出 start≤15 + span≤24 = 38 节，不夹住的话
@@ -266,7 +275,7 @@ object MobileDomParser {
 
     /** "rgb(231, 108, 108)" -> 0xFFE76C6C；非法颜色不进入位运算。 */
     fun parseColor(text: String): Int {
-        val m = Regex("([0-9]{1,3})\\s*,\\s*([0-9]{1,3})\\s*,\\s*([0-9]{1,3})").find(text) ?: return 0
+        val m = RGB_TRIPLE.find(text) ?: return 0
         val channels = m.groupValues.drop(1).map { it.toIntOrNull() ?: return 0 }
         if (channels.any { it !in 0..255 }) return 0
         val (r, g, b) = channels

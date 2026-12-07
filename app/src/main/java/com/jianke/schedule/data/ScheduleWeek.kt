@@ -12,6 +12,9 @@ import java.time.temporal.ChronoUnit
  */
 object ScheduleWeek {
 
+    /** 从学期标签里读「第 N 周」（只在开学日期缺失时用）。 */
+    private val WEEK_IN_LABEL = Regex("第\\s*([0-9]{1,2})\\s*周")
+
     /**
      * 当前是第几周 = (今天 - 学期起点) / 7 + 1，夹在 1..totalWeeks 内。
      *
@@ -30,7 +33,7 @@ object ScheduleWeek {
             return 1
         }
         val total = maxOf(1, schedule.semester.effectiveTotalWeeks)
-        return Regex("第\\s*([0-9]{1,2})\\s*周").find(schedule.semester.label)
+        return WEEK_IN_LABEL.find(schedule.semester.label)
             ?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, total) ?: 1
     }
 

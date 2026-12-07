@@ -28,12 +28,18 @@ object ApiValidator {
     fun currentWeekOf(bodyText: String): Int = WeekParser.currentWeekOf(bodyText)
 
     /**
+     * 归一化要剔除的「噪音」字符：空白、全半角括号、常见标点与分隔符。
+     * 提到 object 级别只编译一次——它会按「页面每条课程 × 接口每条记录」调用。
+     */
+    private val NAME_NOISE = Regex("[\\s()（）\\[\\]【】·、,，.。\\-—_/\\\\]")
+
+    /**
      * 课程名归一化：忽略全半角括号、空格、标点差异。
      * 大写必须用 Locale.ROOT：默认 locale 下（如土耳其语）「i」会变成「İ」，
      * 而页面 JS 的 toUpperCase() 不区分 locale，两边会对不上。
      */
     fun normName(s: String): String =
-        s.replace(Regex("[\\s()（）\\[\\]【】·、,，.。\\-—_/\\\\]"), "").uppercase(Locale.ROOT)
+        s.replace(NAME_NOISE, "").uppercase(Locale.ROOT)
 
     fun keyOf(c: Course): String =
         normName(c.name) + "|" + c.dayOfWeek + "|" + c.startPeriod + "|" + c.endPeriod

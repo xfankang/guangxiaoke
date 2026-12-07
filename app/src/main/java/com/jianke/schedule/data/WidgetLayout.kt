@@ -25,6 +25,10 @@ object WidgetLayout {
     /** 组件宽度够不够放下时间（2×2 这类极窄组件只留色点 + 课名）。 */
     const val TIME_MIN_WIDTH_DP = 150
 
+    /** 课名简化用的括号正则；小组件每次刷新每行都要跑一次，提到在外面只编译一次。 */
+    private val FULL_WIDTH_PAREN = Regex("（[^）]*）")
+    private val ASCII_PAREN = Regex("\\([^)]*\\)")
+
     enum class RowStyle { XL, L, M, S }
 
     /** 选中的行样式 + 是否显示日期头部（极矮组件会隐藏头部保课程）。 */
@@ -69,8 +73,8 @@ object WidgetLayout {
      */
     fun shortCourseName(name: String): String {
         var short = name
-        short = short.replace(Regex("（[^）]*）"), "")
-        short = short.replace(Regex("\\([^)]*\\)"), "")
+        short = short.replace(FULL_WIDTH_PAREN, "")
+        short = short.replace(ASCII_PAREN, "")
         short = short.split('/', '／').first()
         return short.trim().trimEnd('·', '-', '—', ':', '：', ' ')
     }

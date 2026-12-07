@@ -84,9 +84,13 @@ object ZfsoftParser {
             val day = firstInt(o, "xqj", "xingqi", "dayOfWeek", "xq") ?: continue
             val periods = parsePeriods(firstString(o, "jcs", "jcsText", "jc", "periods"))
                 ?: continue
-            // 大节编号 -> 小节：第 n 大节 = 2n-1 ~ 2n 小节
-            val firstPeriod = if (bigPeriodMode) periods.first * 2 - 1 else periods.first
-            val lastPeriod = if (bigPeriodMode) periods.second * 2 else periods.second
+            // 大节编号 -> 小节：第 n 大节 = 2n-1 ~ 2n 小节。
+            // 加倍后必须夹回可存储范围（1..20）：encode 不校验、decode 校验，
+            // 越界的记录落盘后再读会被静默拒收（v4.3.7 的丢课事故同一类）。
+            val firstPeriod = (if (bigPeriodMode) periods.first * 2 - 1 else periods.first)
+                .coerceIn(1, MAX_PERIOD)
+            val lastPeriod = (if (bigPeriodMode) periods.second * 2 else periods.second)
+                .coerceIn(firstPeriod, MAX_PERIOD)
             // 周次字段各版本不一样：正方标准是 zcd，但这个学校 sjkList 用的是 qsjsz，
             // 必须都试一遍；否则会走到「空 -> 每周都有」的兜底，把整张课表搞乱。
             val weeksText = firstString(
@@ -136,10 +140,23 @@ object ZfsoftParser {
         return null
     }
 
+    /**
+     * 结束节次的统一上限，与存储层（ScheduleCodec 按 1~20 校验）保持一致。
+     * 大节编号加倍最坏能算出 40 节，不夹住的话落盘再回读时这门课会被静默拒收。
+     */
+    private const val MAX_PERIOD = 20
+
+    /**
+     * 提取文本里的全部数字。提到 object 级别只编译一次：
+     * 原来每次 parsePeriods / parseWeeks 都要重新编译一遍正则，
+     * 而这两个函数在导入时会对每条记录、每个周次段各调用一次。
+     */
+    private val DIGITS = Regex("[0-9]+")
+
     /** "1-2" / "3" / "1-2节" -> 1..2 / 3..3 */
     fun parsePeriods(text: String?): Pair<Int, Int>? {
         if (text.isNullOrBlank()) return null
-        val nums = Regex("[0-9]+").findAll(text).map { it.value.toIntOrNull() ?: -1 }.filter { it > 0 }.toList()
+        val nums = DIGITS.findAll(text).map { it.value.toIntOrNull() ?: -1 }.filter { it > 0 }.toList()
         if (nums.isEmpty()) return null
         val start = nums.first()
         val end = if (nums.size > 1) nums[1] else start
@@ -165,7 +182,7 @@ object ZfsoftParser {
             if (part.isEmpty()) continue
             val odd = part.contains("单") || part.contains("奇")
             val even = part.contains("双") || part.contains("偶")
-            val nums = Regex("[0-9]+").findAll(part)
+            val nums = DIGITS.findAll(part)
                 .map { it.value.toIntOrNull() ?: -1 }
                 .filter { it > 0 }
                 .toList()
