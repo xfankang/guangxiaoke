@@ -44,7 +44,7 @@
 # 调试版
 ./gradlew :app:assembleDebug
 
-# 单元测试（190 个：定点用例 + 性质测试 + 基准）
+# 单元测试（207 个：定点用例 + 性质测试 + 基准）
 ./gradlew :app:testDebugUnitTest
 
 # 正式版（需要签名配置，见下）
