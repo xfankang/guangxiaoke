@@ -74,7 +74,10 @@ import com.jianke.schedule.data.layoutDay
 import com.jianke.schedule.data.ongoingCourseOf
 import com.jianke.schedule.data.schoolBigPeriods
 import com.jianke.schedule.data.ScheduleWeek
+import com.jianke.schedule.data.WidgetRowStatus
+import com.jianke.schedule.data.rowStatusOf
 import com.jianke.schedule.data.schoolLessonTimes
+import java.util.IdentityHashMap
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Button
@@ -192,12 +195,12 @@ fun HomeScreen(
                     MODE_WEEK -> Column(modifier = Modifier.fillMaxSize()) {
                         val shownWeek = pagerState.currentPage + 1
                         val dayCount = if (showWeekend) 7 else 5
-                        val dates = ScheduleWeek.weekDatesOf(
-                            schedule.semester.effectiveStartDate,
-                            shownWeek,
-                        ).take(dayCount)
-                        val weekCourses = schedule.coursesOfWeek(shownWeek)
-                            .filter { it.dayOfWeek <= dayCount }
+                        val dates = remember(schedule.semester.effectiveStartDate, shownWeek, dayCount) {
+                            ScheduleWeek.weekDatesOf(schedule.semester.effectiveStartDate, shownWeek).take(dayCount)
+                        }
+                        val weekCourses = remember(schedule, shownWeek, dayCount) {
+                            schedule.coursesOfWeek(shownWeek).filter { it.dayOfWeek <= dayCount }
+                        }
                         WeekNavBar(
                             week = shownWeek,
                             totalWeeks = totalWeeks,
@@ -231,8 +234,9 @@ fun HomeScreen(
                                 // 周视图格子不让它钻进 Dock 底下（课不被玻璃压住）
                                 .padding(bottom = contentPadding.calculateBottomPadding()),
                         ) { page ->
-                            val pageCourses = schedule.coursesOfWeek(page + 1)
-                                .filter { it.dayOfWeek <= dayCount }
+                            val pageCourses = remember(schedule, page, dayCount) {
+                                schedule.coursesOfWeek(page + 1).filter { it.dayOfWeek <= dayCount }
+                            }
                             WeekGrid(
                                 courses = pageCourses,
                                 dayCount = dayCount,
@@ -393,12 +397,16 @@ private fun UpdatePage(
     }
 }
 
+/** 距离 updatedAt 经过的整天数（<=0 时返回 0）。 */
+private fun daysSince(updatedAt: Long): Int =
+    if (updatedAt <= 0L) -1 else ((System.currentTimeMillis() - updatedAt) / 86_400_000L).toInt()
+
 /** 上次更新时间的口语化描述。 */
 private fun lastUpdateText(updatedAt: Long): String {
-    if (updatedAt <= 0L) return "从未更新"
-    val days = ((System.currentTimeMillis() - updatedAt) / 86_400_000L).toInt()
+    val days = daysSince(updatedAt)
     return when {
-        days <= 0 -> "今天"
+        days < 0 -> "从未更新"
+        days == 0 -> "今天"
         days == 1 -> "昨天"
         else -> days.toString() + " 天前"
     }
@@ -598,8 +606,7 @@ private fun DayHeader(dates: List<LocalDate?>, isCurrentWeek: Boolean) {
  */
 @Composable
 private fun StaleHint(updatedAt: Long, onImport: () -> Unit) {
-    if (updatedAt <= 0L) return
-    val days = ((System.currentTimeMillis() - updatedAt) / 86_400_000L).toInt()
+    val days = daysSince(updatedAt)
     if (days < STALE_DAYS) return
     Row(
         modifier = Modifier
@@ -639,7 +646,10 @@ private fun WeekGrid(
     onCourseClick: (Course, Rect) -> Unit,
 ) {
     val wallpaper = LocalWallpaperActive.current
-    val rects = remember(courses) { HashMap<Course, Rect>() }
+    val rects = remember(courses) { IdentityHashMap<Course, Rect>() }
+    val dayLayouts = remember(courses, dayCount) {
+        (1..dayCount).map { day -> day to layoutDay(courses.filter { it.dayOfWeek == day }) }
+    }
     val slotColor = if (wallpaper) {
         MiuixTheme.colorScheme.surface.copy(alpha = 0.55f)
     } else {
@@ -704,8 +714,7 @@ private fun WeekGrid(
                 }
             }
             // 按天分组摆放：同一天里时间重叠的课并排，不重叠的照旧占满整列
-            (1..dayCount).forEach { day ->
-                val placed = layoutDay(courses.filter { it.dayOfWeek == day })
+            dayLayouts.forEach { (day, placed) ->
                 placed.forEach { p ->
                     val course = p.course
                     // 格子外框按「列宽 + 净间距」算，格子自己再各缩进半个间距，
@@ -1080,26 +1089,21 @@ private fun TodayTimeline(
             todayCourses.forEach { course ->
                 val endTime = schoolLessonTimes[course.endPeriod]?.second
                 val startTime = schoolLessonTimes[course.startPeriod]?.first
-                val done = endTime != null && runCatching {
-                    !now.isBefore(LocalTime.parse(endTime))
-                }.getOrDefault(false)
-                val ongoing = !done && startTime != null && runCatching {
-                    !now.isBefore(LocalTime.parse(startTime))
-                }.getOrDefault(false)
-                if (!done) allFinished = false
-                val status = when {
-                    done -> STATUS_DONE
-                    ongoing -> STATUS_ONGOING
-                    else -> STATUS_TODO
+                val rowStatus = rowStatusOf(course, now)
+                if (rowStatus != WidgetRowStatus.DONE) allFinished = false
+                val status = when (rowStatus) {
+                    WidgetRowStatus.DONE -> STATUS_DONE
+                    WidgetRowStatus.ONGOING -> STATUS_ONGOING
+                    WidgetRowStatus.UPCOMING -> STATUS_TODO
                 }
                 TodayCourseRow(
                     course = course,
                     startTime = startTime,
                     endTime = endTime,
                     status = status,
-                    finishedCount = if (done) finishedCount else 0,
+                    finishedCount = if (rowStatus == WidgetRowStatus.DONE) finishedCount else 0,
                 )
-                if (done) finishedCount++
+                if (rowStatus == WidgetRowStatus.DONE) finishedCount++
             }
 
             if (allFinished) {

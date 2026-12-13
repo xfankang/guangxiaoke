@@ -25,6 +25,26 @@ sealed interface ClassNow {
     data object NoClass : ClassNow
 }
 
+private val PRE_PARSED_SCHOOL_TIMES: Array<Pair<LocalTime, LocalTime>?> = Array(13) { idx ->
+    schoolLessonTimes[idx]?.let { LocalTime.parse(it.first) to LocalTime.parse(it.second) }
+}
+
+private fun parseTimePair(
+    periodStart: Int,
+    periodEnd: Int,
+    lessonTimes: Map<Int, Pair<String, String>>,
+): Pair<LocalTime, LocalTime>? {
+    if (lessonTimes === schoolLessonTimes) {
+        val s = if (periodStart in 1..12) PRE_PARSED_SCHOOL_TIMES[periodStart]?.first else null
+        val e = if (periodEnd in 1..12) PRE_PARSED_SCHOOL_TIMES[periodEnd]?.second else null
+        if (s != null && e != null) return s to e
+        return null
+    }
+    val s = lessonTimes[periodStart]?.first?.toTimeOrNull() ?: return null
+    val e = lessonTimes[periodEnd]?.second?.toTimeOrNull() ?: return null
+    return s to e
+}
+
 /**
  * 按 [now] 判断今天的状态。
  *
@@ -39,14 +59,19 @@ fun currentClassState(
     if (todayCourses.isEmpty()) return ClassNow.NoClass
     val sorted = todayCourses.sortedBy { it.startPeriod }
     for (course in sorted) {
-        val start = lessonTimes[course.startPeriod]?.first?.toTimeOrNull() ?: continue
-        val end = lessonTimes[course.endPeriod]?.second?.toTimeOrNull() ?: continue
+        val pair = parseTimePair(course.startPeriod, course.endPeriod, lessonTimes) ?: continue
+        val start = pair.first
+        val end = pair.second
         if (!now.isBefore(start) && now.isBefore(end)) {
             return ClassNow.Ongoing(course, end, minutesBetween(now, end))
         }
     }
     for (course in sorted) {
-        val start = lessonTimes[course.startPeriod]?.first?.toTimeOrNull() ?: continue
+        val start = if (lessonTimes === schoolLessonTimes) {
+            if (course.startPeriod in 1..12) PRE_PARSED_SCHOOL_TIMES[course.startPeriod]?.first else null
+        } else {
+            lessonTimes[course.startPeriod]?.first?.toTimeOrNull()
+        } ?: continue
         if (now.isBefore(start)) {
             return ClassNow.Upcoming(course, start, minutesBetween(now, start))
         }
@@ -141,8 +166,8 @@ fun widgetDay(
         )
     }
     val week = ScheduleWeek.currentWeekOf(schedule, today)
-    val courses = schedule.coursesOfWeek(week)
-        .filter { it.dayOfWeek == today.dayOfWeek.value }
+    val dow = today.dayOfWeek.value
+    val courses = schedule.courses.filter { it.dayOfWeek == dow && it.isInWeek(week) }
         .sortedWith(compareBy({ it.startPeriod }, { it.name }))
     if (courses.isEmpty()) {
         return WidgetDay(
@@ -151,14 +176,16 @@ fun widgetDay(
         )
     }
 
-    val statuses = courses.map { rowStatusOf(it, now, lessonTimes) }
-    val rows = courses.mapIndexed { i, course ->
-        WidgetRow(
-            name = course.name,
-            timeRange = timeRangeOf(course, lessonTimes),
-            room = course.room,
-            status = statuses[i],
-            accent = if (course.color != 0) course.color else CourseColors.of(course.name),
+    val rows = ArrayList<WidgetRow>(courses.size)
+    for (course in courses) {
+        rows.add(
+            WidgetRow(
+                name = course.name,
+                timeRange = timeRangeOf(course, lessonTimes),
+                room = course.room,
+                status = rowStatusOf(course, now, lessonTimes),
+                accent = if (course.color != 0) course.color else CourseColors.of(course.name),
+            ),
         )
     }
 
@@ -170,29 +197,29 @@ fun widgetDay(
     )
 }
 
-private fun rowStatusOf(
+fun rowStatusOf(
     course: Course,
     now: LocalTime,
-    lessonTimes: Map<Int, Pair<String, String>>,
+    lessonTimes: Map<Int, Pair<String, String>> = schoolLessonTimes,
 ): WidgetRowStatus {
-    val start = lessonTimes[course.startPeriod]?.first?.toTimeOrNull()
-    val end = lessonTimes[course.endPeriod]?.second?.toTimeOrNull()
-    // 作息查不到的脏课照常列出来（信息比静默丢掉更重要），状态按「还没上」处理
-    if (start == null || end == null) return WidgetRowStatus.UPCOMING
+    val pair = parseTimePair(course.startPeriod, course.endPeriod, lessonTimes)
+    // 作息查不到或起止倒挂的脏课照常列出来（信息比静默丢掉更重要），状态按「还没上」处理
+    if (pair == null || pair.second.isBefore(pair.first)) return WidgetRowStatus.UPCOMING
     return when {
-        !now.isBefore(end) -> WidgetRowStatus.DONE
-        !now.isBefore(start) -> WidgetRowStatus.ONGOING
+        !now.isBefore(pair.second) -> WidgetRowStatus.DONE
+        !now.isBefore(pair.first) -> WidgetRowStatus.ONGOING
         else -> WidgetRowStatus.UPCOMING
     }
 }
 
-private fun timeRangeOf(
+fun timeRangeOf(
     course: Course,
-    lessonTimes: Map<Int, Pair<String, String>>,
+    lessonTimes: Map<Int, Pair<String, String>> = schoolLessonTimes,
+    separator: String = "-",
 ): String {
     val start = lessonTimes[course.startPeriod]?.first
     val end = lessonTimes[course.endPeriod]?.second
-    return if (start != null && end != null) start + "-" + end else "时间待定"
+    return if (start != null && end != null) start + separator + end else "时间待定"
 }
 
 /**
@@ -212,17 +239,28 @@ fun nextWidgetRefreshAt(
     val midnight = today.plusDays(1).atTime(0, 0, 5).atZone(zone).toInstant().toEpochMilli()
     if (schedule == null) return midnight
     val week = ScheduleWeek.currentWeekOf(schedule, today)
-    val todayCourses = schedule.coursesOfWeek(week).filter { it.dayOfWeek == today.dayOfWeek.value }
-    val nextBoundary = todayCourses
-        .flatMap { course ->
-            listOfNotNull(
-                lessonTimes[course.startPeriod]?.first?.toTimeOrNull(),
-                lessonTimes[course.endPeriod]?.second?.toTimeOrNull(),
-            )
+    val dow = today.dayOfWeek.value
+    var minBoundary: LocalTime? = null
+    for (course in schedule.courses) {
+        if (course.dayOfWeek != dow || !course.isInWeek(week)) continue
+        val start = if (lessonTimes === schoolLessonTimes) {
+            if (course.startPeriod in 1..12) PRE_PARSED_SCHOOL_TIMES[course.startPeriod]?.first else null
+        } else {
+            lessonTimes[course.startPeriod]?.first?.toTimeOrNull()
         }
-        .filter { it.isAfter(now) }
-        .minOrNull()
-        ?: return midnight
+        if (start != null && start.isAfter(now) && (minBoundary == null || start.isBefore(minBoundary))) {
+            minBoundary = start
+        }
+        val end = if (lessonTimes === schoolLessonTimes) {
+            if (course.endPeriod in 1..12) PRE_PARSED_SCHOOL_TIMES[course.endPeriod]?.second else null
+        } else {
+            lessonTimes[course.endPeriod]?.second?.toTimeOrNull()
+        }
+        if (end != null && end.isAfter(now) && (minBoundary == null || end.isBefore(minBoundary))) {
+            minBoundary = end
+        }
+    }
+    val nextBoundary = minBoundary ?: return midnight
     val boundaryEpoch = today.atTime(nextBoundary).atZone(zone).toInstant().toEpochMilli()
     return minOf(boundaryEpoch, midnight)
 }

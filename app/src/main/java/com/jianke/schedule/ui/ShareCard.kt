@@ -10,7 +10,7 @@ import com.jianke.schedule.data.Course
 import com.jianke.schedule.data.CourseColors
 import com.jianke.schedule.data.Schedule
 import com.jianke.schedule.data.ScheduleWeek
-import com.jianke.schedule.data.schoolLessonTimes
+import com.jianke.schedule.data.timeRangeOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -115,20 +115,10 @@ object ShareCard {
 
     private fun courseSub(course: Course): String {
         val period = "第${course.periodText}节"
-        val time = timeRange(course)
+        val time = timeRangeOf(course)
         val room = if (course.room.isNotBlank()) course.room else "教室待定"
         val teacher = if (course.teacher.isNotBlank()) " · " + course.teacher else ""
         return "$period · $time · $room$teacher"
-    }
-
-    private fun timeRange(course: Course): String {
-        val start = schoolLessonTimes[course.startPeriod]?.first
-        val end = schoolLessonTimes[course.endPeriod]?.second
-        return when {
-            start != null && end != null -> "$start-$end"
-            start != null -> start
-            else -> "时间待定"
-        }
     }
 
     /** 单行绘制：超出 maxWidth 就截断并补省略号，避免文字画出画布被静默裁掉。 */

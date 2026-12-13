@@ -76,7 +76,8 @@ object WidgetLayout {
         short = short.replace(FULL_WIDTH_PAREN, "")
         short = short.replace(ASCII_PAREN, "")
         short = short.split('/', '／').first()
-        return short.trim().trimEnd('·', '-', '—', ':', '：', ' ')
+        val trimmed = short.trim().trimEnd('·', '-', '—', ':', '：', ' ')
+        return trimmed.ifBlank { name.trim() }
     }
 
     /**

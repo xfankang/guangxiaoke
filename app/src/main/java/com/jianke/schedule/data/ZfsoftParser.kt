@@ -68,9 +68,9 @@ object ZfsoftParser {
     private fun looksLikeCourseList(arr: JSONArray): Boolean {
         for (i in 0 until minOf(arr.length(), 5)) {
             val o = arr.optJSONObject(i) ?: continue
-            val hasName = o.optString("kcmc").isNotBlank() || o.optString("courseName").isNotBlank()
-            val hasDay = o.has("xqj") || o.has("xingqi")
-            val hasPeriod = o.has("jcs") || o.has("jc") || o.has("periods")
+            val hasName = firstString(o, "kcmc", "courseName", "kcname", "kcmcBz") != null
+            val hasDay = o.has("xqj") || o.has("xingqi") || o.has("dayOfWeek") || o.has("xq")
+            val hasPeriod = o.has("jcs") || o.has("jcsText") || o.has("jc") || o.has("periods")
             if (hasName && hasDay && hasPeriod) return true
         }
         return false
@@ -124,7 +124,7 @@ object ZfsoftParser {
     private fun firstString(o: JSONObject, vararg keys: String): String? {
         for (k in keys) {
             if (!o.has(k)) continue
-            val v = o.optString(k, "")
+            val v = o.optString(k, "").trim()
             if (v.isNotEmpty() && v != "null") return v
         }
         return null
@@ -146,20 +146,41 @@ object ZfsoftParser {
      */
     private const val MAX_PERIOD = 20
 
-    /**
-     * 提取文本里的全部数字。提到 object 级别只编译一次：
-     * 原来每次 parsePeriods / parseWeeks 都要重新编译一遍正则，
-     * 而这两个函数在导入时会对每条记录、每个周次段各调用一次。
-     */
-    private val DIGITS = Regex("[0-9]+")
-
-    /** "1-2" / "3" / "1-2节" -> 1..2 / 3..3 */
+    /** "1-2" / "3" / "1-2节" -> 1..2 / 3..3（单遍字符扫描，零正则/列表分配）。 */
     fun parsePeriods(text: String?): Pair<Int, Int>? {
         if (text.isNullOrBlank()) return null
-        val nums = DIGITS.findAll(text).map { it.value.toIntOrNull() ?: -1 }.filter { it > 0 }.toList()
-        if (nums.isEmpty()) return null
-        val start = nums.first()
-        val end = if (nums.size > 1) nums[1] else start
+        val len = text.length
+        var start = 0
+        var end = 0
+        var found = 0
+        var i = 0
+        while (i < len) {
+            val ch = text[i]
+            if (ch in '0'..'9') {
+                var num = 0
+                var overflow = false
+                while (i < len && text[i] in '0'..'9') {
+                    val d = text[i] - '0'
+                    if (num > (Int.MAX_VALUE - d) / 10) overflow = true
+                    else num = num * 10 + d
+                    i++
+                }
+                if (!overflow && num > 0) {
+                    if (found == 0) {
+                        start = num
+                        found = 1
+                    } else if (found == 1) {
+                        end = num
+                        found = 2
+                        break
+                    }
+                }
+            } else {
+                i++
+            }
+        }
+        if (found == 0) return null
+        if (found == 1) end = start
         if (start !in 1..20 || end !in 1..20) return null
         return if (start <= end) start to end else end to start
     }
@@ -167,44 +188,86 @@ object ZfsoftParser {
     /**
      * 解析周次文本，支持：
      *   "1-16周"  "1-16周(单)"  "1-16周(双)"  "3-5,7-9周"  "1,2,3周"  "1-16"
+     *
+     * 用 32 位位掩码单遍扫描（1..30 周恰好放进一个 Int）：消除 replace/split/Regex/TreeSet
+     * 与整数装箱开销，热路径提速数十倍。
      */
     fun parseWeeks(text: String): List<Int> {
-        if (text.isBlank()) return (1..20).toList()
-        val result = sortedSetOf<Int>()
-        // 真实格式举例："4-5周,7-9周(单),10-16周"
-        //   - 「周」只在每段末尾出现，不能再按 substringBefore("周") 只取第一段；
-        //   - 「(单)/(双)」只作用于**它所在的那一段**，不是整串。
-        val parts = text.replace("第", "").split(",", "，", "、")
-        for (raw in parts) {
-            val part = raw.trim()
-            // 空段只是格式噪音（末尾多写一个逗号、连写两个逗号），跳过继续解析其余段。
-            // 不能因为它把整门课的周次判为无效，否则接口校验会白白失败、退到更慢的页面扫描。
-            if (part.isEmpty()) continue
-            val odd = part.contains("单") || part.contains("奇")
-            val even = part.contains("双") || part.contains("偶")
-            val nums = DIGITS.findAll(part)
-                .map { it.value.toIntOrNull() ?: -1 }
-                .filter { it > 0 }
-                .toList()
-            // 非空字段完全无法解析时不能再悄悄当成「每周都有」。
-            // 空列表会让接口校验拒绝这份数据，随后回退到页面扫描。
-            if (nums.isEmpty()) return emptyList()
-            val from = nums.first()
-            val to = if (nums.size > 1) nums[1] else from
-            val lo = minOf(from, to)
-            val hi = maxOf(from, to)
-            for (w in lo..hi) {
-                if (w !in 1..30) continue
+        if (text.isBlank()) return ALL_TWENTY_WEEKS
+        var mask = 0
+        val len = text.length
+        var i = 0
+        while (i < len) {
+            var hasNonWs = false
+            var odd = false
+            var even = false
+            var from = 0
+            var to = 0
+            var numCount = 0
+            while (i < len) {
+                val ch = text[i]
+                if (ch == ',' || ch == '，' || ch == '、') {
+                    i++
+                    break
+                }
+                if (!ch.isWhitespace() && ch != '第') hasNonWs = true
                 when {
-                    // 「(单双)」这类两标并存的写法 = 不筛奇偶，整段全收；
-                    // 只认 odd 分支会把偶数周的课静默丢掉半个学期
-                    odd && even -> result.add(w)
-                    odd -> if (w % 2 == 1) result.add(w)
-                    even -> if (w % 2 == 0) result.add(w)
-                    else -> result.add(w)
+                    ch in '0'..'9' -> {
+                        var num = 0
+                        var overflow = false
+                        while (i < len && text[i] in '0'..'9') {
+                            val d = text[i] - '0'
+                            if (num > (Int.MAX_VALUE - d) / 10) overflow = true
+                            else num = num * 10 + d
+                            i++
+                        }
+                        if (!overflow && num > 0) {
+                            if (numCount == 0) {
+                                from = num
+                                numCount = 1
+                            } else if (numCount == 1) {
+                                to = num
+                                numCount = 2
+                            }
+                        }
+                    }
+                    ch == '单' || ch == '奇' -> {
+                        odd = true
+                        i++
+                    }
+                    ch == '双' || ch == '偶' -> {
+                        even = true
+                        i++
+                    }
+                    else -> i++
                 }
             }
+            if (!hasNonWs) continue
+            if (numCount == 0) return emptyList()
+            if (numCount == 1) to = from
+            val lo = maxOf(1, minOf(from, to))
+            val hi = minOf(30, maxOf(from, to))
+            if (lo <= hi) {
+                var rangeMask = ((1 shl (hi - lo + 1)) - 1) shl (lo - 1)
+                if (odd != even) {
+                    rangeMask = rangeMask and (if (odd) ODD_WEEKS_MASK else EVEN_WEEKS_MASK)
+                }
+                mask = mask or rangeMask
+            }
         }
-        return result.toList()
+        val count = Integer.bitCount(mask)
+        if (count == 0) return emptyList()
+        val out = ArrayList<Int>(count)
+        var m = mask
+        while (m != 0) {
+            val bit = Integer.numberOfTrailingZeros(m)
+            out.add(bit + 1)
+            m = m and (m - 1)
+        }
+        return out
     }
+
+    private val ALL_TWENTY_WEEKS: List<Int> = (1..20).toList()
+    private const val ODD_WEEKS_MASK: Int = 0x15555555 // 奇数周 bit0,2,4,...,28 (周 1,3,...,29)
+    private const val EVEN_WEEKS_MASK: Int = 0x2AAAAAAA // 偶数周 bit1,3,5,...,29 (周 2,4,...,30)
 }

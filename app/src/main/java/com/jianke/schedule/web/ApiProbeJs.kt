@@ -28,11 +28,11 @@ object ApiProbeJs {
   function hb(stage) {
     report(JSON.stringify({ hb: stage }));
   }
-  function txt(el) {
-    if (!el) { return ''; }
-    var t = el.innerText || el.textContent || '';
-    return t.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim();
-  }
+${ScheduleJs.JS_TXT_HELPERS}
+${ScheduleJs.JS_STYLE_HELPERS}
+${ScheduleJs.jsReadyHelper(120)}
+${ScheduleJs.JS_WEEK_FROM_BODY}
+${ScheduleJs.JS_WEEK_OPTIONS}
   function norm(s) {
     return String(s || '')
       .replace(/[\s\(\)（）\[\]【】·、,，.。\-—_\/\\]/g, '')
@@ -42,69 +42,12 @@ object ApiProbeJs {
     var el = document.getElementById(id);
     return el ? String(el.value || '') : '';
   }
-  // 等「课表网格容器」出现就往下走（6 秒兜底）。注意不能等「有课程格子」——
-  // 页面停在没有课的那一周时（例如上次逐周扫描把它留在第 1 周）本来就没有格子，
-  // 白等 15 秒之后仍然拿不到标尺，校验必然失败。真正的对策是下面的周次对齐。
-  function gxkReady(fn) {
-    var tries = 0;
-    var timer = setInterval(function () {
-      tries++;
-      if (document.querySelector('.Courses-content') || document.querySelector('ul.stage_k')) {
-        clearInterval(timer); fn();
-      } else if (tries >= 120) { clearInterval(timer); fn(); }
-    }, 50);
-  }
-
-  // ---- 周次对齐 ----
-  // 页面可能停在没有课的一周（典型：上一次逐周扫描把状态留在第 1 周，会话记住了）。
-  // 那样页面上一个格子都没有、没法给接口当比对标尺，校验必然失败、白退慢路径。
-  // 动手前先按正文里的「第N周 起/止日期」算出今天属于第几周，把页面直接跳到那一周。
-  function todayNum() {
-    var d = new Date();
-    return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
-  }
-  function weekFromBodyDates(body) {
-    var re = /第\s*([0-9]{1,2})\s*周\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:\s*\/\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2}))?/g;
-    var m, first = 0;
-    var today = todayNum();
-    while ((m = re.exec(body))) {
-      var w = parseInt(m[1], 10);
-      if (!(w >= 1 && w <= 30)) { continue; }
-      if (!first) { first = w; }
-      var d1 = parseInt(m[2], 10) * 10000 + parseInt(m[3], 10) * 100 + parseInt(m[4], 10);
-      var d2 = m[5] ? (parseInt(m[5], 10) * 10000 + parseInt(m[6], 10) * 100 + parseInt(m[7], 10)) : d1;
-      if (today >= d1 && today <= d2) { return w; }
-    }
-    return first;
-  }
   function shownWeek() {
     var w = parseInt(field('zs_hide'), 10);
     if (w >= 1 && w <= 30) { return w; }
     var m = /第\s*([0-9]{1,2})\s*周/.exec(document.body ? (document.body.innerText || '') : '');
     var w2 = m ? parseInt(m[1], 10) : 0;
     return (w2 >= 1 && w2 <= 30) ? w2 : 0;
-  }
-  function weekOptions() {
-    var found = {};
-    var selects = document.querySelectorAll('select');
-    for (var s = 0; s < selects.length; s++) {
-      var opts = selects[s].querySelectorAll('option');
-      for (var i = 0; i < opts.length; i++) {
-        var m = /^第\s*([0-9]{1,2})\s*周(?:\s|$)/.exec(txt(opts[i]));
-        var w = m ? parseInt(m[1], 10) : 0;
-        if (w >= 1 && w <= 30) { found[w] = { mode: 'select', select: selects[s], value: opts[i].value }; }
-      }
-    }
-    if (Object.keys(found).length) { return found; }
-    var all = document.querySelectorAll('li,span,div,a,button');
-    for (var j = 0; j < all.length; j++) {
-      var e = all[j];
-      if (e.children && e.children.length > 1) { continue; }
-      var m2 = /^第\s*([0-9]{1,2})\s*周(?:\s|$)/.exec(txt(e));
-      var w2 = m2 ? parseInt(m2[1], 10) : 0;
-      if (w2 >= 1 && w2 <= 30 && !found[w2]) { found[w2] = { mode: 'click', el: e }; }
-    }
-    return found;
   }
   function waitWeek(w, cb) {
     var tries = 0;
@@ -182,15 +125,13 @@ object ApiProbeJs {
           var t = txt(span);
           if (!t) { continue; }
           var st = span.getAttribute('style') || '';
-          var hm = /height:\s*([0-9.]+)px/.exec(st);
-          var cm = /background-color:\s*(rgb\([^)]*\))/.exec(st);
           pageCells.push({
             t: t,
             d: j,
             p: i,
             q: span.getAttribute('data-qsj') || '',
-            h: hm ? parseFloat(hm[1]) : 0,
-            col: cm ? cm[1] : ''
+            h: styleHeight(st),
+            col: styleColor(st)
           });
           var qv = parseInt(span.getAttribute('data-qsj'), 10);
           if (qv > 0 && i > 0) {

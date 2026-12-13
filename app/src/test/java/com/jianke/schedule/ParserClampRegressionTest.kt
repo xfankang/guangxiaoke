@@ -1,7 +1,11 @@
 package com.jianke.schedule
 
+import com.jianke.schedule.data.Course
 import com.jianke.schedule.data.MobileDomParser
+import com.jianke.schedule.data.UpdateChecker
+import com.jianke.schedule.data.WidgetLayout
 import com.jianke.schedule.data.ZfsoftParser
+import com.jianke.schedule.data.layoutDay
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -109,5 +113,39 @@ class ParserClampRegressionTest {
             assertTrue("'$text' -> %08X".format(c), c == 0 || (c ushr 24) == 0xFF)
         }
         assertEquals(0xFFE76C6C.toInt(), MobileDomParser.parseColor("rgb(231, 108, 108)"))
+    }
+
+    /** 空白/仅空格的课名不能进入课表（否则落盘后 trim 成空串被静默丢弃）。 */
+    @Test
+    fun whitespaceOnlyCourseNameIsRejected() {
+        val apiJson = """[{"kcmc":"   ","xqj":"1","jcs":"1-2","zcd":"1-16周"}]"""
+        assertTrue(ZfsoftParser.parseCourses(apiJson).isNullOrEmpty())
+
+        val fullScanJson = """{"courses":[{"n":"   ","d":1,"p":1,"h":50,"w":[1]}],"unit":50,"perRow":1}"""
+        assertTrue(MobileDomParser.parseFullScan(fullScanJson).isNullOrEmpty())
+    }
+
+    /** 小组件简化纯括号/斜杠课名时绝不能退化成空串。 */
+    @Test
+    fun widgetShortCourseNameNeverReturnsBlank() {
+        assertEquals("（重修）", WidgetLayout.shortCourseName("（重修）"))
+        assertEquals("/CAD", WidgetLayout.shortCourseName("/CAD"))
+    }
+
+    /** layoutDay 遇到值相等的重复 Course 时必须分进不同车道，不能在 HashMap 里键碰撞覆盖。 */
+    @Test
+    fun layoutDayHandlesDuplicateEqualCourses() {
+        val dup = Course("高等数学", "张三", "6-101", 1, 1, 2, listOf(1, 2), "1-2周")
+        val placed = layoutDay(listOf(dup, dup.copy()))
+        assertEquals(2, placed.size)
+        assertEquals(2, placed[0].lanes)
+        assertEquals(setOf(0, 1), placed.map { it.lane }.toSet())
+    }
+
+    /** GitHub Release JSON 里 tag_name 为 JSON null 时不能当成字符串 "null"。 */
+    @Test
+    fun updateCheckerRejectsJsonNullTagName() {
+        val release = UpdateChecker.parse("""{"tag_name":null,"html_url":"https://example.com"}""")
+        assertTrue(release == null)
     }
 }

@@ -46,7 +46,7 @@ object Wallpaper {
             val backup = backupFile(context)
             val current = file(context)
             if (backup.exists()) {
-                writeAtomically(current, backup)
+                ScheduleStore.writeAtomically(current) { out -> backup.inputStream().use { it.copyTo(out) } }
                 backup.delete()
             } else {
                 current.delete()
@@ -73,7 +73,7 @@ object Wallpaper {
             backupReady = backup(context)
             if (!backupReady) return false
             // 正式文件走原子替换：写入中途被杀也不会留下半张图，旧图还在备份里。
-            writeAtomically(file(context), temp)
+            ScheduleStore.writeAtomically(file(context)) { out -> temp.inputStream().use { it.copyTo(out) } }
             true
         } catch (e: Exception) {
             if (backupReady) restoreBackup(context)
@@ -121,19 +121,5 @@ object Wallpaper {
         AtomicFile(file(context)).delete()
         AtomicFile(backupFile(context)).delete()
         tempFile(context).delete()
-    }
-
-    /** 先写临时文件再替换正式文件，避免中途失败留下半份图片。 */
-    private fun writeAtomically(target: File, source: File) {
-        val atomic = AtomicFile(target)
-        val stream = atomic.startWrite()
-        try {
-            source.inputStream().use { it.copyTo(stream) }
-            stream.flush()
-            atomic.finishWrite(stream)
-        } catch (e: Exception) {
-            atomic.failWrite(stream)
-            throw e
-        }
     }
 }

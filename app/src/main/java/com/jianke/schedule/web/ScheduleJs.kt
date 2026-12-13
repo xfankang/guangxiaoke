@@ -15,6 +15,97 @@ object ScheduleJs {
 
     const val BRIDGE_NAME = "GXKBridge"
 
+    /** 四个注入脚本共用的 DOM / 样式 / 就绪等待 / 周次日期解析片段，避免重复维护。 */
+    internal const val JS_TXT_HELPERS = """
+  function txt(el) {
+    if (!el) { return ''; }
+    var t = el.innerText || el.textContent || '';
+    return t.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+  }"""
+
+    internal const val JS_STYLE_HELPERS = """
+  function styleHeight(style) {
+    var m = /height:\s*([0-9.]+)px/.exec(style || '');
+    return m ? parseFloat(m[1]) : 0;
+  }
+  function styleColor(style) {
+    var m = /background-color:\s*(rgb\([^)]*\))/.exec(style || '');
+    return m ? m[1] : '';
+  }"""
+
+    internal fun jsReadyHelper(maxTries: Int) = """
+  function gxkReady(fn) {
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries++;
+      if (document.querySelector('.Courses-content') || document.querySelector('ul.stage_k')) {
+        clearInterval(timer); fn();
+      } else if (tries >= $maxTries) { clearInterval(timer); fn(); }
+    }, 50);
+  }"""
+
+    internal const val JS_WEEK_FROM_BODY = """
+  function weekFromBodyDates(body) {
+    var re = /第\s*([0-9]{1,2})\s*周\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:\s*\/\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2}))?/g;
+    var m, first = 0;
+    var now = new Date();
+    var today = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
+    while ((m = re.exec(body))) {
+      var w = parseInt(m[1], 10);
+      if (!(w >= 1 && w <= 30)) { continue; }
+      if (!first) { first = w; }
+      var d1 = parseInt(m[2], 10) * 10000 + parseInt(m[3], 10) * 100 + parseInt(m[4], 10);
+      var d2 = m[5] ? (parseInt(m[5], 10) * 10000 + parseInt(m[6], 10) * 100 + parseInt(m[7], 10)) : d1;
+      if (today >= d1 && today <= d2) { return w; }
+    }
+    return first;
+  }"""
+
+    internal const val JS_WEEK_OPTIONS = """
+  function weekOptions() {
+    var found = {};
+    var selects = document.querySelectorAll('select');
+    for (var s = 0; s < selects.length; s++) {
+      var opts = selects[s].querySelectorAll('option');
+      for (var i = 0; i < opts.length; i++) {
+        var m = /^第\s*([0-9]{1,2})\s*周(?:\s|$)/.exec(txt(opts[i]));
+        var w = m ? parseInt(m[1], 10) : 0;
+        if (w >= 1 && w <= 30) { found[w] = { mode: 'select', select: selects[s], value: opts[i].value, week: w }; }
+      }
+    }
+    if (Object.keys(found).length) { return found; }
+    var all = document.querySelectorAll('li,span,div,a,button');
+    for (var j = 0; j < all.length; j++) {
+      var e = all[j];
+      if (e.children && e.children.length > 1) { continue; }
+      var m2 = /^第\s*([0-9]{1,2})\s*周(?:\s|$)/.exec(txt(e));
+      var w2 = m2 ? parseInt(m2[1], 10) : 0;
+      if (w2 >= 1 && w2 <= 30 && !found[w2]) { found[w2] = { mode: 'click', el: e, week: w2 }; }
+    }
+    return found;
+  }"""
+
+    internal const val JS_FIND_NAV = """
+  function findNav(dir) {
+    function nearWeek(el) {
+      var p = el.parentElement;
+      for (var d = 0; d < 4 && p; d++) {
+        if (/第\s*[0-9]+\s*周/.test(p.innerText || '')) { return true; }
+        p = p.parentElement;
+      }
+      return false;
+    }
+    var all = document.querySelectorAll('div,span,a,i,button');
+    for (var i = 0; i < all.length; i++) {
+      var e = all[i];
+      if (e.children && e.children.length > 0) { continue; }
+      if (txt(e) !== dir) { continue; }
+      if (!nearWeek(e)) { continue; }
+      return e;
+    }
+    return null;
+  }"""
+
     /**
      * 在页面内部一次性扫完整学期：
      * 先往后翻到学期末、再往回翻到第 1 周，每翻一周等页面更新后抓一次，
@@ -29,31 +120,12 @@ object ScheduleJs {
     if (!active()) { return; }
     try { window.GXKBridge.post('fullscan', String(payload)); } catch (e) { }
   }
-  function txt(el) {
-    if (!el) { return ''; }
-    var t = el.innerText || el.textContent || '';
-    // 折叠空行与 scrapeScript 同口径：名字与教室之间夹空元素时，教室才不会取到空串
-    return t.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
-  }
-  function styleHeight(style) {
-    var m = /height:\s*([0-9.]+)px/.exec(style || '');
-    return m ? parseFloat(m[1]) : 0;
-  }
-  function styleColor(style) {
-    var m = /background-color:\s*(rgb\([^)]*\))/.exec(style || '');
-    return m ? m[1] : '';
-  }
-  // 页面「正在显示的周」的识别（注意：不是「日历上的当前周」，两个语义必须分开）：
-  // 1. 结构提取（首选）：从「>/」翻页按钮所在的表头小块里取周次 —— 那一块只有
-  //    当前显示的周，不受正文里下拉框文字的干扰。下拉框列出的全学期周次里，
-  //    真实当前周（第 11 周）的日期罩着今天，跳到别的周时若按「今天在范围内」
-  //    识别会把所有格子贴错周 —— 这是逐周扫描最容易翻车的地方。
-  //    表头小块会被页面重渲染换掉：缓存节点只在 isConnected 且文本仍含周次时复用，
-  //    失效就重新定位。
-  // 2. 正文兜底（翻页按钮不在 DOM 里时）：
-  //    a. 箭头紧邻的「第N周」（< 第3周 … > 的文本布局，同样锚定「显示中的周」）
-  //    b. 今天落在日期范围内的行（此时显示的就是真实当前周）
-  //    c. 第一行带日期的 → 最后宽松匹配第一个 1~30 的「第N周」
+$JS_TXT_HELPERS
+$JS_STYLE_HELPERS
+$JS_WEEK_FROM_BODY
+$JS_WEEK_OPTIONS
+$JS_FIND_NAV
+${jsReadyHelper(100)}
   var headerBox = null;
   function headerContainer() {
     if (headerBox && headerBox.isConnected && /第\s*[0-9]{1,2}\s*周/.test(headerBox.innerText || '')) {
@@ -86,19 +158,8 @@ object ScheduleJs {
       var wa = parseInt(ma[1], 10);
       if (wa >= 1 && wa <= 30) { return wa; }
     }
-    var re = /第\s*([0-9]{1,2})\s*周\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:\s*\/\s*([0-9]{4})-([0-9]{1,2})-([0-9]{1,2}))?/g;
-    var m, first = 0;
-    var now = new Date();
-    var today = now.getFullYear() * 10000 + (now.getMonth() + 1) * 100 + now.getDate();
-    while ((m = re.exec(body))) {
-      var w = parseInt(m[1], 10);
-      if (!(w >= 1 && w <= 30)) { continue; }
-      if (!first) { first = w; }
-      var d1 = parseInt(m[2], 10) * 10000 + parseInt(m[3], 10) * 100 + parseInt(m[4], 10);
-      var d2 = m[5] ? parseInt(m[5], 10) * 10000 + parseInt(m[6], 10) * 100 + parseInt(m[7], 10) : d1;
-      if (today >= d1 && today <= d2) { return w; }
-    }
-    if (first) { return first; }
+    var byDate = weekFromBodyDates(body);
+    if (byDate) { return byDate; }
     var re2 = /第\s*([0-9]{1,2})\s*周/g;
     var m2;
     while ((m2 = re2.exec(body))) {
@@ -151,7 +212,6 @@ object ScheduleJs {
         if (!sp) { continue; }
         var q = parseInt(sp.getAttribute('data-qsj'), 10);
         if (q > 0) {
-          // 第 0 行没有区分度（两种公式都得 1），只看后面的行
           if (rows > 0) {
             var ratio = (q - 1) / rows;
             if (Math.abs(ratio - 2) < 0.25) { two++; } else if (Math.abs(ratio - 1) < 0.25) { one++; }
@@ -170,38 +230,8 @@ object ScheduleJs {
       perRow: perRow
     };
   }
-  function findNav(dir) {
-    function nearWeek(el) {
-      var p = el.parentElement;
-      for (var d = 0; d < 4 && p; d++) {
-        if (/第\s*[0-9]+\s*周/.test(p.innerText || '')) { return true; }
-        p = p.parentElement;
-      }
-      return false;
-    }
-    var all = document.querySelectorAll('div,span,a,i,button');
-    for (var i = 0; i < all.length; i++) {
-      var e = all[i];
-      if (e.children && e.children.length > 0) { continue; }
-      if (txt(e) !== dir) { continue; }
-      if (!nearWeek(e)) { continue; }
-      return e;
-    }
-    return null;
-  }
   function fire(el) {
     try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (e) { }
-  }
-  // 页面网格还没渲染出来时等一等（就绪等待替代 App 侧的固定延时）：
-  // 一出现立刻往下走，5 秒仍没有就照常执行，兜底行为与旧固定延时一致。
-  function gxkReady(fn) {
-    var tries = 0;
-    var timer = setInterval(function () {
-      tries++;
-      if (document.querySelector('.Courses-content') || document.querySelector('ul.stage_k')) {
-        clearInterval(timer); fn();
-      } else if (tries >= 100) { clearInterval(timer); fn(); }
-    }, 50);
   }
   // 连续两次抓到的网格完全一致才算渲染稳定；空网格（没课的周）多等几拍再认。
   // 渲染中途读数会把格子记错周，宁可多等一两拍也不能录错。
@@ -333,34 +363,6 @@ object ScheduleJs {
   // 任何一次跳转都要验证「周次已变成目标且网格稳定」，连续 3 次失败就整段退回翻页老路。
   var picker = null;
   var jumpFails = 0;
-  function weekNumFromText(t) {
-    var m = /^第\s*([0-9]{1,2})\s*周(?:\s|$)/.exec((t || '').trim());
-    return m ? parseInt(m[1], 10) : 0;
-  }
-  function findWeekOptions() {
-    var found = {};
-    var selects = document.querySelectorAll('select');
-    for (var s = 0; s < selects.length; s++) {
-      var opts = selects[s].querySelectorAll('option');
-      for (var i = 0; i < opts.length; i++) {
-        var w = weekNumFromText(txt(opts[i]));
-        if (w >= 1 && w <= 30) {
-          found[w] = { mode: 'select', select: selects[s], value: opts[i].value, week: w };
-        }
-      }
-    }
-    if (Object.keys(found).length) { return found; }
-    var all = document.querySelectorAll('li,span,div,a,button');
-    for (var j = 0; j < all.length; j++) {
-      var e = all[j];
-      if (e.children && e.children.length > 1) { continue; }
-      var w2 = weekNumFromText(txt(e));
-      if (w2 >= 1 && w2 <= 30 && !found[w2]) {
-        found[w2] = { mode: 'click', el: e, week: w2 };
-      }
-    }
-    return found;
-  }
   function pickerTrusted(found) {
     var weeks = Object.keys(found).map(Number).sort(function (a, b) { return a - b; });
     if (weeks.length < 8 || weeks[0] !== 1) { return false; }
@@ -473,7 +475,7 @@ object ScheduleJs {
     grabStable(function () {
       if (!active()) { return; }
       record();
-      var found = findWeekOptions();
+      var found = weekOptions();
       if (pickerTrusted(found)) {
         picker = { byWeek: found };
         var weeks = Object.keys(found).map(Number).sort(function (a, b) { return a - b; });
@@ -495,22 +497,9 @@ object ScheduleJs {
   function report(kind, payload) {
     try { window.GXKBridge.post(kind, String(payload)); } catch (e) { }
   }
-  function txt(el) {
-    if (!el) { return ''; }
-    var t = el.innerText || el.textContent || '';
-    t = t.replace(/\u00a0/g, ' ');
-    t = t.replace(/[ \t]+/g, ' ');
-    t = t.replace(/\n\s*\n+/g, '\n');
-    return t.trim();
-  }
-  function styleHeight(style) {
-    var m = /height:\s*([0-9.]+)px/.exec(style || '');
-    return m ? parseFloat(m[1]) : 0;
-  }
-  function styleColor(style) {
-    var m = /background-color:\s*(rgb\([^)]*\))/.exec(style || '');
-    return m ? m[1] : '';
-  }
+$JS_TXT_HELPERS
+$JS_STYLE_HELPERS
+${jsReadyHelper(100)}
   window.__gxkScrape = function () {
     var content = document.querySelector('.Courses-content');
     if (!content) {
@@ -589,16 +578,6 @@ object ScheduleJs {
       displayedWeek: displayedWeek()
     }));
   };
-  // 就绪等待：网格没渲染出来就抓等于白抓。一出现立刻抓，5 秒兜底照常执行。
-  function gxkReady(fn) {
-    var tries = 0;
-    var timer = setInterval(function () {
-      tries++;
-      if (document.querySelector('.Courses-content') || document.querySelector('ul.stage_k')) {
-        clearInterval(timer); fn();
-      } else if (tries >= 100) { clearInterval(timer); fn(); }
-    }, 50);
-  }
   gxkReady(function () { window.__gxkScrape(); });
 })();
 """.trimIndent()
@@ -648,15 +627,8 @@ object ScheduleJs {
   function report(payload) {
     try { window.GXKBridge.post('nav', String(payload)); } catch (e) { }
   }
-  function txt(e) { return (e.innerText || e.textContent || '').trim(); }
-  function nearWeek(el) {
-    var p = el.parentElement;
-    for (var d = 0; d < 4 && p; d++) {
-      if (/第\s*[0-9]+\s*周/.test(p.innerText || '')) { return true; }
-      p = p.parentElement;
-    }
-    return false;
-  }
+$JS_TXT_HELPERS
+$JS_FIND_NAV
   var DIR = '${dir}';
   function fire(el) {
     // 一次导航只发一个 click；同时派发 touch/click 会让部分页面连续翻两周。
@@ -664,16 +636,7 @@ object ScheduleJs {
       el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
     } catch (e) { }
   }
-  var all = document.querySelectorAll('div,span,a,i,button');
-  var target = null;
-  for (var i = 0; i < all.length; i++) {
-    var e = all[i];
-    if (e.children && e.children.length > 0) { continue; }
-    if (txt(e) !== DIR) { continue; }
-    if (!nearWeek(e)) { continue; }
-    target = e;
-    break;
-  }
+  var target = findNav(DIR);
   if (!target) { report(JSON.stringify({ ok: false, reason: 'no-next-button' })); return; }
   fire(target);
   report(JSON.stringify({ ok: true }));

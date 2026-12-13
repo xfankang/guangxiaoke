@@ -43,27 +43,44 @@ object CourseSessions {
      *   空                 -> "每周"
      */
     fun formatWeeks(weeks: List<Int>): String {
-        val values = weeks.filter { it in 1..30 }.distinct().sorted()
-        if (values.isEmpty()) return "每周"
-        // 整个列表是等差 2（单周/双周）：用 区间(单)/(双) 更贴近教务原文
-        if (values.size >= 2 && values.zipWithNext().all { (a, b) -> b - a == 2 }) {
-            val suffix = if (values.first() % 2 == 1) "(单)" else "(双)"
-            return values.first().toString() + "-" + values.last() + "周" + suffix
+        var mask = 0
+        for (i in 0 until weeks.size) {
+            val w = weeks[i]
+            if (w in 1..30) mask = mask or (1 shl (w - 1))
         }
-        // 其余情况：压缩连续段
-        val segments = ArrayList<String>()
-        var start = values.first()
-        var prev = values.first()
-        for (w in values.drop(1)) {
-            if (w == prev + 1) {
-                prev = w
-            } else {
-                segments.add(if (start == prev) start.toString() else start.toString() + "-" + prev)
-                start = w
-                prev = w
+        if (mask == 0) return "每周"
+        val count = Integer.bitCount(mask)
+        if (count >= 2) {
+            val first = Integer.numberOfTrailingZeros(mask) + 1
+            val last = 32 - Integer.numberOfLeadingZeros(mask)
+            // 整个掩码恰好是等差 2（单周/双周）：区间长度 == (last - first) / 2 + 1 且与交替掩码对齐
+            val span = last - first
+            if (span % 2 == 0 && count == span / 2 + 1) {
+                val expected = (((1 shl (span + 1)) - 1) shl (first - 1)) and
+                    (if (first % 2 == 1) 0x15555555 else 0x2AAAAAAA)
+                if (mask == expected) {
+                    val suffix = if (first % 2 == 1) "(单)" else "(双)"
+                    return "$first-$last" + "周" + suffix
+                }
             }
         }
-        segments.add(if (start == prev) start.toString() else start.toString() + "-" + prev)
-        return segments.joinToString(",") + "周"
+        val sb = StringBuilder(24)
+        var m = mask
+        var firstSeg = true
+        while (m != 0) {
+            val startBit = Integer.numberOfTrailingZeros(m)
+            val shifted = m ushr startBit
+            val runLen = Integer.numberOfTrailingZeros(shifted.inv())
+            val startWeek = startBit + 1
+            val endWeek = startBit + runLen
+            if (!firstSeg) sb.append(',')
+            firstSeg = false
+            sb.append(startWeek)
+            if (endWeek > startWeek) sb.append('-').append(endWeek)
+            val runMask = if (runLen >= 30) -1 else ((1 shl runLen) - 1) shl startBit
+            m = m and runMask.inv()
+        }
+        sb.append('周')
+        return sb.toString()
     }
 }

@@ -3,6 +3,7 @@ package com.jianke.schedule
 import com.jianke.schedule.data.Course
 import com.jianke.schedule.data.MobileDomParser
 import com.jianke.schedule.data.Schedule
+import com.jianke.schedule.data.ScheduleBuilder
 import com.jianke.schedule.data.ScheduleCodec
 import com.jianke.schedule.data.SemesterInfo
 import com.jianke.schedule.data.ZfsoftParser
@@ -32,8 +33,10 @@ class ParserStorageInvariantTest {
             courses = listOf(course),
             updatedAt = 0L,
         )
-        val back = ScheduleCodec.decode(JSONObject(ScheduleCodec.encode(schedule))) ?: return false
-        return back.courses.any { it.name == course.name && it.dayOfWeek == course.dayOfWeek }
+        val backDom = ScheduleCodec.decode(JSONObject(ScheduleCodec.encode(schedule))) ?: return false
+        val backStream = ScheduleCodec.decode(ScheduleCodec.encode(schedule)) ?: return false
+        return backDom == backStream &&
+            backStream.courses.any { it.name == course.name && it.dayOfWeek == course.dayOfWeek }
     }
 
     private fun assertAllSurvive(label: String, produced: List<Course>) {
@@ -155,5 +158,74 @@ class ParserStorageInvariantTest {
             produced.addAll(parsed)
         }
         assertAllSurvive("ZfsoftParser", produced)
+    }
+
+    /**
+     * 不变量：MobileDomParser.parseFullScan 产出的课程也必须可存（含空白名、脏周次/节次/星期）。
+     * 曾发现的反例："n": "   "（3 个空格）通过了 length >= 2 检查，却在 decode.trim() 后被静默丢弃。
+     */
+    @Test
+    fun fullScanCoursesAreAlwaysStorable() {
+        val rnd = Random(20_260_908)
+        val produced = ArrayList<Course>()
+        repeat(2000) {
+            val arr = JSONArray()
+            repeat(rnd.nextInt(1, 5)) {
+                val weeksArr = JSONArray()
+                repeat(rnd.nextInt(0, 6)) { weeksArr.put(rnd.nextInt(-2, 40)) }
+                arr.put(
+                    JSONObject()
+                        .put("n", listOf("高数", "   ", " 大学英语 ", "A", "体育Ⅰ", "null").random(rnd))
+                        .put("r", listOf("6-101", "   ", "", "null").random(rnd))
+                        .put("d", rnd.nextInt(-3, 10))
+                        .put("p", rnd.nextInt(-2, 20))
+                        .put("h", rnd.nextInt(0, 500).toDouble())
+                        .put("w", weeksArr)
+                        .put("col", listOf("", "rgb(231,108,108)", "bad").random(rnd)),
+                )
+            }
+            val raw = JSONObject()
+                .put("courses", arr)
+                .put("unit", listOf(0.0, 50.0, 80.0).random(rnd))
+                .put("perRow", rnd.nextInt(0, 4))
+                .toString()
+            MobileDomParser.parseFullScan(raw)?.let { produced.addAll(it) }
+        }
+        assertAllSurvive("parseFullScan", produced)
+    }
+
+    /**
+     * 不变量：ScheduleBuilder.build 的输出必须能完整往返存储，不会因 totalWeeks 越界而被篡改。
+     */
+    @Test
+    fun scheduleBuilderOutputAlwaysRoundTrips() {
+        val rnd = Random(77_889)
+        repeat(400) {
+            val courses = (0 until rnd.nextInt(0, 6)).map { i ->
+                val s = rnd.nextInt(1, 18)
+                Course(
+                    name = "课$i",
+                    teacher = "师$i",
+                    room = "6-10$i",
+                    dayOfWeek = rnd.nextInt(1, 8),
+                    startPeriod = s,
+                    endPeriod = rnd.nextInt(s, 21),
+                    weeks = (1..30).filter { rnd.nextInt(4) == 0 },
+                    weeksText = "1-16周",
+                    color = 0,
+                )
+            }
+            val allWeeks = (0 until rnd.nextInt(0, 5)).map { rnd.nextInt(1, 45) }
+            val built = ScheduleBuilder.build(
+                bodyText = "第${rnd.nextInt(1, 26)}周 2026-09-07/2026-09-13",
+                courses = courses,
+                allWeeks = allWeeks,
+            )
+            val encoded = ScheduleCodec.encode(built)
+            val decodedStream = ScheduleCodec.decode(encoded)
+            val decodedDom = ScheduleCodec.decode(JSONObject(encoded))
+            assertTrue("流式解码不等：$built vs $decodedStream", decodedStream == built)
+            assertTrue("流式与 DOM 解码不一致", decodedStream == decodedDom)
+        }
     }
 }

@@ -24,9 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.jianke.schedule.data.Wallpaper
@@ -68,7 +66,6 @@ fun WallpaperEditorDialog(
     var scale by remember { mutableFloatStateOf(initialScale.coerceIn(MIN_SCALE, MAX_SCALE)) }
     var fracX by remember { mutableFloatStateOf(initialFracX) }
     var fracY by remember { mutableFloatStateOf(initialFracY) }
-    var box by remember { mutableStateOf(IntSize.Zero) }
 
     // 「能挪多远」只跟宽高比有关，与用 dp 还是 px 无关。
     // 用屏幕尺寸算 —— 预览框的布局尺寸第一帧还是 0，拿它算会得出错误结论。
@@ -100,7 +97,6 @@ fun WallpaperEditorDialog(
                         .aspectRatio(aspect)
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color.Black)
-                        .onGloballyPositioned { box = it.size }
                         .pointerInput(Unit) {
                             detectTransformGestures { _, pan, zoom, _ ->
                                 val next = (scale * zoom).coerceIn(MIN_SCALE, MAX_SCALE)

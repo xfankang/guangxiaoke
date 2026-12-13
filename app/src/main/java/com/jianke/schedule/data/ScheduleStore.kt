@@ -2,9 +2,9 @@ package com.jianke.schedule.data
 
 import android.content.Context
 import android.util.AtomicFile
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 
 /** 课表的本地存储：只存在 App 私有目录，不联网、不上传。 */
 object ScheduleStore {
@@ -30,15 +30,11 @@ object ScheduleStore {
         if (!f.exists() && !bakExists) return null
         val atomic = AtomicFile(f)
         return try {
-            val root = atomic.openRead().bufferedReader().use { reader ->
-                JSONObject(reader.readText())
-            }
+            val text = atomic.openRead().bufferedReader().use { it.readText() }
             // 早期接口导入的数据不作页面课表使用，保持原有的一次性迁移行为。
-            if (root.optString("source") != ScheduleCodec.SOURCE_SCAN) {
+            ScheduleCodec.decodeOrThrow(text) ?: run {
                 atomic.delete()
                 null
-            } else {
-                ScheduleCodec.decode(root)
             }
         } catch (e: Exception) {
             // 解析失败（文件损坏 / 写入中断）时把坏文件改名留档：
@@ -64,8 +60,8 @@ object ScheduleStore {
         return dir
     }
 
-    /** 先写临时文件并同步，再替换正式文件，避免中途失败留下半份 JSON。 */
-    private fun writeAtomically(target: File, content: String) {
+    /** 先写临时文件并同步，再替换正式文件，避免中途失败留下半份内容。 */
+    internal fun writeAtomically(target: File, writer: (OutputStream) -> Unit) {
         target.parentFile?.let { parent ->
             if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
                 throw IOException("Cannot create data directory")
@@ -74,14 +70,21 @@ object ScheduleStore {
         val atomic = AtomicFile(target)
         val stream = atomic.startWrite()
         try {
-            stream.writer().apply {
-                write(content)
-                flush()
-            }
+            writer(stream)
+            stream.flush()
             atomic.finishWrite(stream)
         } catch (e: Exception) {
             atomic.failWrite(stream)
             throw e
+        }
+    }
+
+    private fun writeAtomically(target: File, content: String) {
+        writeAtomically(target) { stream ->
+            stream.writer().apply {
+                write(content)
+                flush()
+            }
         }
     }
 }

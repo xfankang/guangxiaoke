@@ -22,11 +22,13 @@ object ScheduleBuilder {
         val header = WeekParser.pickHeader(bodyText, today)
         val week = header?.week ?: WeekParser.currentWeekOf(bodyText, today).takeIf { it > 0 }
         val startDate = startDateOf(header?.startDate, week)
+        val coursesMaxWeek = courses.maxOfOrNull { it.weeks.maxOrNull() ?: 0 } ?: 0
         val maxWeek = maxOf(
             allWeeks.maxOrNull() ?: 0,
-            courses.flatMap { it.weeks }.maxOrNull() ?: 0,
+            coursesMaxWeek,
+            week ?: 0,
             18,
-        )
+        ).coerceIn(1, 30)
         val prev = previous?.semester
         val keepManual = prev != null && prev.hasManual && prev.startDate == startDate
         return Schedule(

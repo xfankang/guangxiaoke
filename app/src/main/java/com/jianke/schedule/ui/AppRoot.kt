@@ -266,24 +266,14 @@ fun AppRoot() {
                                     mode = NavigationBarDisplayMode.IconOnly,
                                     color = barSurface(),
                                 ) {
-                                    NavigationBarItem(
-                                        selected = tab == 0,
-                                        onClick = { tab = 0 },
-                                        icon = MiuixIcons.Weeks,
-                                        label = "课表",
-                                    )
-                                    NavigationBarItem(
-                                        selected = tab == 1,
-                                        onClick = { tab = 1 },
-                                        icon = MiuixIcons.Settings,
-                                        label = "设置",
-                                    )
-                                    NavigationBarItem(
-                                        selected = tab == 2,
-                                        onClick = { tab = 2 },
-                                        icon = AboutCircleIcon,
-                                        label = "关于",
-                                    )
+                                    dockItems.forEachIndexed { index, item ->
+                                        NavigationBarItem(
+                                            selected = tab == index,
+                                            onClick = { tab = index },
+                                            icon = item.icon,
+                                            label = item.label,
+                                        )
+                                    }
                                 }
                             }
                         },

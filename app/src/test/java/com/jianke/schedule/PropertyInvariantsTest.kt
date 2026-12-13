@@ -1,30 +1,44 @@
 package com.jianke.schedule
 
 import com.jianke.schedule.data.ApiValidator
+import com.jianke.schedule.data.ClassNow
 import com.jianke.schedule.data.Course
 import com.jianke.schedule.data.CourseColors
 import com.jianke.schedule.data.CourseSessions
 import com.jianke.schedule.data.MobileDomParser
 import com.jianke.schedule.data.PeriodTime
 import com.jianke.schedule.data.Schedule
+import com.jianke.schedule.data.ScheduleBuilder
 import com.jianke.schedule.data.ScheduleCodec
 import com.jianke.schedule.data.ScheduleMerger
 import com.jianke.schedule.data.ScheduleWeek
 import com.jianke.schedule.data.SemesterInfo
 import com.jianke.schedule.data.UpdateChecker
+import com.jianke.schedule.data.WeekParser
 import com.jianke.schedule.data.WidgetLayout
+import com.jianke.schedule.data.WidgetRowStatus
 import com.jianke.schedule.data.ZfsoftParser
+import com.jianke.schedule.data.currentClassState
 import com.jianke.schedule.data.layoutDay
 import com.jianke.schedule.data.nextWidgetRefreshAt
+import com.jianke.schedule.data.ongoingCourseOf
 import com.jianke.schedule.data.rowIndexOf
+import com.jianke.schedule.data.rowStatusOf
+import com.jianke.schedule.data.schoolBigPeriods
+import com.jianke.schedule.data.schoolLessonTimes
 import com.jianke.schedule.data.schoolPeriodTimes
 import com.jianke.schedule.data.widgetDay
+import com.jianke.schedule.ui.wallpaperPanLimit
+import com.jianke.schedule.web.SchoolEndpoints
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -182,8 +196,11 @@ class PropertyInvariantsTest {
                 courses = courses,
                 updatedAt = rnd.nextLong(0, 2_000_000_000_000L),
             )
-            val decoded = ScheduleCodec.decode(JSONObject(ScheduleCodec.encode(schedule)))
-            p.holds("n=$n 往返不等：\n  原=" + schedule + "\n  回=" + decoded, decoded == schedule)
+            val encoded = ScheduleCodec.encode(schedule)
+            val decodedDom = ScheduleCodec.decode(JSONObject(encoded))
+            val decodedStream = ScheduleCodec.decode(encoded)
+            p.holds("n=$n 往返不等：\n  原=" + schedule + "\n  回=" + decodedDom, decodedDom == schedule)
+            p.holds("n=$n 流式解码与 DOM 不等", decodedStream == decodedDom)
         }
         assertNoViolations(p)
     }
@@ -219,9 +236,12 @@ class PropertyInvariantsTest {
                 courses = courses,
                 updatedAt = 0L,
             )
-            val once = ScheduleCodec.decode(JSONObject(ScheduleCodec.encode(schedule)))
+            val encoded = ScheduleCodec.encode(schedule)
+            val once = ScheduleCodec.decode(encoded)
                 ?: return@repeat
-            val twice = ScheduleCodec.decode(JSONObject(ScheduleCodec.encode(once)))
+            val onceDom = ScheduleCodec.decode(JSONObject(encoded))
+            p.holds("一次流式与 DOM 不等", once == onceDom)
+            val twice = ScheduleCodec.decode(ScheduleCodec.encode(once))
             p.holds("一次=$once\n二次=$twice", once == twice)
         }
         assertNoViolations(p)
@@ -241,19 +261,30 @@ class PropertyInvariantsTest {
         val p = Prop("layoutDay 车道不重叠 + 车道数等于最大并发")
         val rnd = Random(4_242)
         repeat(3000) {
-            val n = rnd.nextInt(0, 7)
+            val n = rnd.nextInt(0, 8)
             val courses = (0 until n).map { i ->
                 val start = rnd.nextInt(1, 21)
                 val end = rnd.nextInt(start, 21)
                 Course(
-                    name = "c$i", teacher = "", room = "", dayOfWeek = 1,
-                    startPeriod = start, endPeriod = end, weeks = emptyList(), weeksText = "",
+                    // 刻意制造同名同属性重复课程，检验不会因 data class 值相等在 Map 里发生碰撞覆盖
+                    name = "c" + rnd.nextInt(0, 3),
+                    teacher = "",
+                    room = "",
+                    dayOfWeek = 1,
+                    startPeriod = start,
+                    endPeriod = end,
+                    weeks = emptyList(),
+                    weeksText = "",
                 )
             }
             val placed = layoutDay(courses)
 
             p.holds("课程数 $n 返回 ${placed.size}", placed.size == courses.size)
-            p.holds("课程重复/丢失", placed.map { it.course }.sortedBy { it.name } == courses.sortedBy { it.name })
+            p.holds(
+                "课程重复/丢失",
+                placed.map { it.course }.sortedWith(compareBy({ it.name }, { it.startPeriod }, { it.endPeriod })) ==
+                    courses.sortedWith(compareBy({ it.name }, { it.startPeriod }, { it.endPeriod })),
+            )
 
             for (a in placed) {
                 p.holds("lanes<1 on ${a.course.name}", a.lanes >= 1)
@@ -550,6 +581,519 @@ class PropertyInvariantsTest {
                 if (map.size <= 1) p.holds("单周应退化为每周：$c", c.weeks.isEmpty())
             }
             p.holds("空输入应返回空", weekCount != 0 || merged.isEmpty())
+        }
+        assertNoViolations(p)
+    }
+
+    // ---------------------------------------------------------------- 历史 Bug 全覆盖 + 隐式不变量
+
+    /**
+     * 历史 bug（v2.x / v3.7.0）：多段周次每段独立奇偶性、空段跳过、非空不可解析串绝不退化成每周都有。
+     * 形式化规范：parseWeeks(text) == ∪ evalSeg(seg_i) ∩ [1, 30]；任何非空无数字段 => ∅。
+     */
+    @Test
+    fun multiSegmentWeeksFollowPerSegmentParitySpec() {
+        val p = Prop("多段周次文本形式化规范")
+        val rnd = Random(20_261_213)
+        val seps = listOf(",", "，", "、", ", ,", ",,")
+        repeat(1500) {
+            val segCount = rnd.nextInt(1, 5)
+            val expected = sortedSetOf<Int>()
+            val parts = ArrayList<String>(segCount)
+            for (k in 0 until segCount) {
+                val a = rnd.nextInt(1, 26)
+                val b = rnd.nextInt(a, 29)
+                val mode = rnd.nextInt(7) // 0=全 1=单 2=双 3=单双 4=奇 5=偶 6=全角(单)
+                val suffix = when (mode) {
+                    1 -> "周(单)"
+                    2 -> "周(双)"
+                    3 -> "周(单双)"
+                    4 -> "周(奇)"
+                    5 -> "周(偶)"
+                    6 -> "周（单）"
+                    else -> "周"
+                }
+                val prefix = if (rnd.nextBoolean()) "第" else ""
+                val seg = if (a == b && rnd.nextBoolean()) "$prefix$a$suffix" else "$prefix$a-$b$suffix"
+                parts.add(seg)
+                val hi = if (a == b && seg.indexOf('-') < 0) a else b
+                for (w in a..hi) {
+                    if (w !in 1..30) continue
+                    when (mode) {
+                        1, 4, 6 -> if (w % 2 == 1) expected.add(w)
+                        2, 5 -> if (w % 2 == 0) expected.add(w)
+                        else -> expected.add(w)
+                    }
+                }
+            }
+            val text = parts.joinToString(seps.random(rnd)) + if (rnd.nextBoolean()) "," else ""
+            val actual = ZfsoftParser.parseWeeks(text)
+            p.holds("text='$text' actual=$actual expected=${expected.toList()}", actual == expected.toList())
+        }
+
+        // v3.7.0：任何非空但无正整数的段，绝不能静默当成「每周都有」
+        for (bad in listOf("每周", "未知", "单双", "0周", "第周", "1-3周,abc", "0-0周")) {
+            val parsed = ZfsoftParser.parseWeeks(bad)
+            p.holds("坏周次 '$bad' 居然解析出了 $parsed", parsed.isEmpty())
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v2.x / v3.8.0）：非 kbList 数组（sjkList/自定义列表）、qsjsz 周次别名、跨数组去重、坐标域 1..7 / 1..20。
+     */
+    @Test
+    fun zfsoftParserAliasesAndMultiArrayInvariants() {
+        val p = Prop("ZfsoftParser 多数组别名与域边界")
+        val rnd = Random(380_380)
+        val arrayKeys = listOf("kbList", "sjkList", "customList", "otherCourses")
+        val nameKeys = listOf("kcmc", "courseName", "kcname", "kcmcBz")
+        val dayKeys = listOf("xqj", "xingqi", "dayOfWeek", "xq")
+        val periodKeys = listOf("jcs", "jcsText", "jc", "periods")
+        val weekKeys = listOf("zcd", "zcmc", "qsjsz", "zc", "zcdText", "zcstr", "weeks")
+
+        repeat(600) {
+            val root = JSONObject()
+            val expectedKeys = HashSet<String>()
+            repeat(rnd.nextInt(1, 4)) {
+                val arrName = arrayKeys.random(rnd)
+                val arr = root.optJSONArray(arrName) ?: JSONArray().also { root.put(arrName, it) }
+                repeat(rnd.nextInt(1, 4)) { idx ->
+                    val name = "课程" + rnd.nextInt(0, 4)
+                    val day = rnd.nextInt(1, 8)
+                    val sp = rnd.nextInt(1, 10)
+                    val ep = rnd.nextInt(sp, 11)
+                    val wLo = rnd.nextInt(1, 10)
+                    val wHi = rnd.nextInt(wLo, 17)
+                    val o = JSONObject()
+                        .put(nameKeys.random(rnd), " $name ")
+                        .put(dayKeys.random(rnd), day.toString())
+                        .put(periodKeys.random(rnd), "$sp-$ep")
+                        .put(weekKeys.random(rnd), "$wLo-${wHi}周")
+                    arr.put(o)
+                    expectedKeys.add("$name|$day|$sp|$ep|$wLo-$wHi")
+                }
+            }
+            val parsed = ZfsoftParser.parseCourses(root.toString(), bigPeriodMode = false)
+            p.holds("非空课表解析为 null", parsed != null)
+            if (parsed != null) {
+                p.holds("跨数组未去重", parsed.size == expectedKeys.size)
+                p.holds("坐标越界", parsed.all { it.dayOfWeek in 1..7 && it.startPeriod in 1..20 && it.endPeriod in it.startPeriod..20 })
+            }
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v3.7.0）：域名白名单必须精确匹配主机名，绝不能被子域后缀/userinfo/非 HTTP 协议绕过。
+     */
+    @Test
+    fun schoolEndpointsHostAndSchemeInvariant() {
+        val p = Prop("SchoolEndpoints 域与协议边界")
+        val paths = listOf("", "/", "/jwglxt/kbcx", "/lyuapServer/login?service=http://jw.gzist.edu.cn")
+        for (scheme in listOf("http", "https", "HTTP", "HTTPS")) {
+            for (path in paths) {
+                p.holds("应放行 jw", SchoolEndpoints.isTrustedUrl("$scheme://jw.gzist.edu.cn$path"))
+                p.holds("应放行 jw courseSystem", SchoolEndpoints.isCourseSystemUrl("$scheme://jw.gzist.edu.cn$path"))
+                p.holds("应放行 ids", SchoolEndpoints.isTrustedUrl("$scheme://ids.gzist.edu.cn$path"))
+                p.holds("ids 不能调导入桥", !SchoolEndpoints.isCourseSystemUrl("$scheme://ids.gzist.edu.cn$path"))
+            }
+        }
+        val evilUrls = listOf(
+            "", "   ", "//jw.gzist.edu.cn/path", "javascript:alert(1)", "file:///etc/passwd",
+            "ftp://jw.gzist.edu.cn/a", "https://jw.gzist.edu.cn.evil.com/a",
+            "https://eviljw.gzist.edu.cn/a", "https://jw.gzist.edu.cn@evil.com/a",
+            "https://evil.com/jw.gzist.edu.cn", "https://evil.com?next=http://jw.gzist.edu.cn",
+        )
+        for (u in evilUrls) {
+            p.holds("应拦截危险 URL: $u", !SchoolEndpoints.isTrustedUrl(u))
+            p.holds("应拦截桥接 URL: $u", !SchoolEndpoints.isCourseSystemUrl(u))
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v3.7.4 / v3.7.5）：任何第 1..5 行的非空子集都能精确反推出 perRow ∈ {1, 2}。
+     */
+    @Test
+    fun periodsPerRowRecoversExactModeExhaustively() {
+        val p = Prop("periodsPerRowOf 穷举反推精确性")
+        for (perRow in 1..2) {
+            for (mask in 1 until (1 shl 5)) {
+                val pairs = ArrayList<Pair<Int, Int>>()
+                // 刻意加入没有区分度的第 0 行噪音
+                pairs.add(0 to 1)
+                for (row in 1..5) {
+                    if (mask and (1 shl (row - 1)) != 0) {
+                        pairs.add(row to (row * perRow + 1))
+                    }
+                }
+                val detected = MobileDomParser.periodsPerRowOf(pairs, stages = 5)
+                p.holds("perRow=$perRow mask=$mask 误判为 $detected", detected == perRow)
+            }
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v3.7.5 / v3.7.7 / v3.8.0）：下拉框排在表头前后、非补零日期、第99周脏值、连续列表校验。
+     */
+    @Test
+    fun weekParserHeaderPriorityAndSemesterCountInvariants() {
+        val p = Prop("WeekParser 日期优先与连续周次")
+        val rnd = Random(375_380)
+        val semStart = LocalDate.of(2026, 9, 1) // 故意用 9-1 非补零月日
+        repeat(400) {
+            val total = rnd.nextInt(8, 22)
+            val targetWeek = rnd.nextInt(1, total + 1)
+            val lines = (1..total).map { w ->
+                val ws = semStart.plusWeeks((w - 1).toLong())
+                val we = ws.plusDays(6)
+                val fmt = { d: LocalDate ->
+                    if (rnd.nextBoolean()) d.toString()
+                    else "${d.year}-${d.monthValue}-${d.dayOfMonth}"
+                }
+                "第${w}周 ${fmt(ws)}/${fmt(we)}"
+            }
+            val dirtyNoise = "第99周 跳号 第0周"
+            // 下拉框全排列在正文前 or 后，加上第99周脏值
+            val body = if (rnd.nextBoolean()) {
+                dirtyNoise + "\n" + lines.joinToString("\n")
+            } else {
+                lines.reversed().joinToString("\n") + "\n" + dirtyNoise
+            }
+            val dayInTarget = semStart.plusWeeks((targetWeek - 1).toLong()).plusDays(rnd.nextInt(0, 7).toLong())
+            val parsed = WeekParser.currentWeekOf(body, dayInTarget)
+            p.holds("target=$targetWeek day=$dayInTarget parsed=$parsed", parsed == targetWeek)
+            p.holds("完整列表 1..$total semesterWeekCount=${WeekParser.semesterWeekCount(body)}", WeekParser.semesterWeekCount(body) == total)
+
+            // 删掉中间某一周：semesterWeekCount 必须返回 null，避免误杀合法课程
+            if (total >= 10) {
+                val dropped = lines.filterIndexed { idx, _ -> idx != 3 }.joinToString("\n")
+                p.holds("缺第4周应返回 null", WeekParser.semesterWeekCount(dropped) == null)
+            }
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v3.8.0 / v4.3.6 / v4.3.12）：ApiValidator 双向校验的完备性与可靠性。
+     * 在土耳其语 Locale 下（i -> İ）依然必须与 JS 口径一致。
+     */
+    @Test
+    fun apiValidatorBidirectionalSoundnessAndCompleteness() {
+        val p = Prop("ApiValidator 双向校验完备性与可靠性")
+        val savedLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            val rnd = Random(4_312)
+            val semStart = LocalDate.of(2026, 9, 7)
+            val bodyBuilder = StringBuilder()
+            for (w in 1..18) {
+                val ws = semStart.plusWeeks((w - 1).toLong())
+                bodyBuilder.append("第").append(w).append("周 ")
+                    .append(ws).append('/').append(ws.plusDays(6)).append('\n')
+            }
+            val body18 = bodyBuilder.toString()
+
+            repeat(200) {
+                val currentWeek = rnd.nextInt(1, 19)
+                val bigMode = rnd.nextBoolean()
+                val unit = listOf(50.0, 80.0, 100.0).random(rnd)
+                val n = rnd.nextInt(2, 6)
+                val apiArr = JSONArray()
+                val pageCells = JSONArray()
+                for (i in 0 until n) {
+                    val day = rnd.nextInt(1, 8)
+                    val bigP = rnd.nextInt(1, 6)
+                    val startP = if (bigMode) bigP * 2 - 1 else (i * 2 + 1).coerceAtMost(9)
+                    val endP = startP + 1
+                    val jcs = if (bigMode) "$bigP" else "$startP-$endP"
+                    val activeThisWeek = (i == 0) || rnd.nextBoolean()
+                    val weeksText = if (activeThisWeek) "1-18周" else {
+                        val other = if (currentWeek == 1) 2 else 1
+                        "${other}周"
+                    }
+                    val baseName = "高等数学i_$i"
+                    val noisyName = if (rnd.nextBoolean()) "高等数学 I（_$i）" else baseName
+                    apiArr.put(
+                        JSONObject()
+                            .put("kcmc", baseName)
+                            .put("xqj", day.toString())
+                            .put("jcs", jcs)
+                            .put("zcd", weeksText),
+                    )
+                    if (activeThisWeek) {
+                        pageCells.put(
+                            JSONObject()
+                                .put("t", "$noisyName\n6-101")
+                                .put("d", day - 1)
+                                .put("p", (startP - 1) / 2)
+                                .put("q", startP.toString())
+                                .put("h", unit)
+                                .put("col", ""),
+                        )
+                    }
+                }
+                val today = semStart.plusWeeks((currentWeek - 1).toLong())
+                // 只保留当前周的那一行日期，精确控制 WeekParser.currentWeekOf
+                val headerBody = "第${currentWeek}周 ${today}/${today.plusDays(6)}\n" + body18
+                // 注意：ApiValidator.validate 内部用 LocalDate.now()，把当前系统周对应的那周设成 currentWeek
+                val realNow = LocalDate.now()
+                val realWeekBody = "第${currentWeek}周 ${realNow}/${realNow.plusDays(6)}"
+                val okRes = ApiValidator.validate(pageCells, realWeekBody, JSONObject().put("kbList", apiArr).toString(), bigMode, unit, pagePerRow = 2)
+                p.holds("匹配数据应通过：${okRes.verdict}", okRes.courses != null)
+
+                // 破坏方向 1：接口里多塞一条本周课 -> 必须拒绝
+                val extraArr = JSONArray(apiArr.toString()).put(
+                    JSONObject().put("kcmc", "幽灵课").put("xqj", "7").put("jcs", "1-2").put("zcd", "1-18周"),
+                )
+                val extraRes = ApiValidator.validate(pageCells, realWeekBody, JSONObject().put("kbList", extraArr).toString(), bigMode, unit)
+                p.holds("接口多课应拒绝", extraRes.courses == null)
+
+                // 破坏方向 2：接口有不可解析周次 -> 必须拒绝
+                val badWeekArr = JSONArray(apiArr.toString()).put(
+                    JSONObject().put("kcmc", "坏周次").put("xqj", "6").put("jcs", "1-2").put("zcd", "每周未知"),
+                )
+                val badWeekRes = ApiValidator.validate(pageCells, realWeekBody, JSONObject().put("kbList", badWeekArr).toString(), bigMode, unit)
+                p.holds("坏周次应拒绝", badWeekRes.courses == null)
+
+                // 破坏方向 3：1..18 周下拉框完整时出现第 22 周的课 -> 必须拒绝
+                val beyondBody = (1..18).joinToString("\n") { w ->
+                    val d = realNow.plusWeeks((w - currentWeek).toLong())
+                    "第${w}周 ${d}/${d.plusDays(6)}"
+                }
+                val beyondArr = JSONArray(apiArr.toString()).put(
+                    JSONObject().put("kcmc", "高数").put("xqj", "1").put("jcs", "1-2").put("zcd", "22周"),
+                )
+                val beyondRes = ApiValidator.validate(pageCells, beyondBody, JSONObject().put("kbList", beyondArr).toString(), bigMode, unit)
+                p.holds("超学期周数应拒绝", beyondRes.courses == null)
+            }
+        } finally {
+            Locale.setDefault(savedLocale)
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v4.3.6 / v4.3.7 / v4.4.0）：
+     * 周一强制对齐、ScheduleBuilder 建表后当周一致、手动校正精确逆运算、换学期自动丢弃旧校正、无日期退回标签。
+     */
+    @Test
+    fun scheduleBuilderAndCalibrationInvariants() {
+        val p = Prop("ScheduleBuilder 与学期校正不变量")
+        val rnd = Random(440_436)
+        repeat(400) {
+            val week = rnd.nextInt(1, 25)
+            // 故意让表头起点落在周二..周日，验证强制对齐到周一
+            val realMonday = LocalDate.of(2026, 9, 7).plusWeeks((week - 1).toLong())
+            val headerStart = realMonday.plusDays(rnd.nextInt(0, 7).toLong())
+            val today = realMonday.plusDays(rnd.nextInt(0, 7).toLong())
+            val body = "第${week}周 ${headerStart}/${realMonday.plusDays(6)}"
+
+            val built = ScheduleBuilder.build(bodyText = body, courses = emptyList(), today = today)
+            p.holds(
+                "建表后 currentWeek=$week 但算出 ${ScheduleWeek.currentWeekOf(built, today)}",
+                ScheduleWeek.currentWeekOf(built, today) == week,
+            )
+
+            // weekDatesOf 永远返回周一..周日连续 7 天
+            val dates = ScheduleWeek.weekDatesOf(built.semester.effectiveStartDate, week)
+            p.holds("dates 数量非 7", dates.size == 7 && dates.none { it == null })
+            if (dates.none { it == null }) {
+                for (i in 0..6) {
+                    p.holds("第 $i 天不是周${i + 1}", dates[i]!!.dayOfWeek.value == i + 1)
+                    if (i > 0) p.holds("日期不连续", dates[i] == dates[i - 1]!!.plusDays(1))
+                }
+                p.holds("today 不在本周渲染范围", today in dates)
+            }
+
+            // 手动校正精确逆运算：选第 targetW 周（共 totalW 周），在当前周任意一天算出来都必须等于 targetW
+            val totalW = rnd.nextInt(1, 31)
+            val targetW = rnd.nextInt(1, totalW + 1)
+            val manualStart = today.with(DayOfWeek.MONDAY).minusWeeks((targetW - 1).toLong()).toString()
+            val calibrated = built.copy(
+                semester = built.semester.copy(manualStartDate = manualStart, manualTotalWeeks = totalW),
+            )
+            p.holds(
+                "校正逆运算失败：target=$targetW actual=${ScheduleWeek.currentWeekOf(calibrated, today)}",
+                ScheduleWeek.currentWeekOf(calibrated, today) == targetW,
+            )
+
+            // 同学期重导保留校正；换学期（startDate 变化）必须丢弃校正
+            val sameSem = ScheduleBuilder.build(body, emptyList(), today = today, previous = calibrated)
+            p.holds("同学期重导丢了手动校正", sameSem.semester.hasManual)
+            val nextSemBody = "第1周 2027-03-01/2027-03-07"
+            val nextSem = ScheduleBuilder.build(nextSemBody, emptyList(), today = LocalDate.of(2027, 3, 2), previous = calibrated)
+            p.holds("换学期未丢弃旧校正", !nextSem.semester.hasManual)
+
+            // 缺失开学日期时退回标签里的周次快照，而非永远第 1 周
+            val noDate = Schedule(
+                semester = SemesterInfo("第 $week 周", "", 25),
+                periodTimes = emptyList(),
+                courses = emptyList(),
+                updatedAt = 0L,
+            )
+            p.holds("无日期退回标签失败", ScheduleWeek.currentWeekOf(noDate, today) == week)
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v4.5.4 / v4.5.5 / v4.5.12）：
+     * currentClassState / ongoingCourseOf / widgetDay / rowStatusOf 的联合不变量。
+     */
+    @Test
+    fun nextClassAndWidgetJointInvariants() {
+        val p = Prop("NextClass 与 WidgetDay 联合不变量")
+        val rnd = Random(455_4512)
+        val monday = LocalDate.of(2026, 11, 23)
+        repeat(800) {
+            val n = rnd.nextInt(0, 7)
+            val courses = (0 until n).map { i ->
+                val s = rnd.nextInt(1, 12)
+                val e = rnd.nextInt(s, 13)
+                Course("课$i", "师$i", "6-10$i", 1, s, e, listOf(1), "1周")
+            }
+            val schedule = Schedule(
+                semester = SemesterInfo("第 1 周", monday.toString(), 18),
+                periodTimes = schoolPeriodTimes,
+                courses = courses,
+                updatedAt = 0L,
+            )
+            val now = LocalTime.of(rnd.nextInt(0, 24), rnd.nextInt(0, 60))
+            val state = currentClassState(courses, now)
+            val day = widgetDay(schedule, monday, now)
+            val ongoingThisWeek = ongoingCourseOf(courses, week = 1, currentWeek = 1, today = monday, now = now)
+            val ongoingOtherWeek = ongoingCourseOf(courses, week = 2, currentWeek = 1, today = monday, now = now)
+
+            p.holds("非本周绝不能高亮正在上课", ongoingOtherWeek == null)
+            p.holds("empty <=> NoClass", (n == 0) == (state is ClassNow.NoClass))
+            when (state) {
+                is ClassNow.Ongoing -> {
+                    p.holds("Ongoing minutesLeft < 1", state.minutesLeft >= 1L)
+                    p.holds("ongoingCourseOf 不一致", ongoingThisWeek == state.course)
+                    p.holds("widgetDay 缺少 ONGOING 行", day.rows.any { it.status == WidgetRowStatus.ONGOING })
+                }
+                is ClassNow.Upcoming -> {
+                    p.holds("Upcoming minutesLeft < 1", state.minutesLeft >= 1L)
+                    p.holds("Upcoming 时不应有 Ongoing", ongoingThisWeek == null)
+                    p.holds("Upcoming 时 widgetDay 不应有 ONGOING", day.rows.none { it.status == WidgetRowStatus.ONGOING })
+                }
+                ClassNow.Finished -> {
+                    p.holds("Finished 时不应有 Ongoing", ongoingThisWeek == null)
+                    p.holds("Finished 时应全部 DONE", day.rows.all { it.status == WidgetRowStatus.DONE })
+                }
+                ClassNow.NoClass -> {
+                    p.holds("NoClass 时不应有行", day.rows.isEmpty())
+                }
+            }
+
+            // rowStatusOf 随时间单调不减（UPCOMING <= ONGOING <= DONE），且脏倒挂节次绝不会提前变成 DONE
+            val dirtyInverted = Course("脏", "", "", 1, 8, 2, listOf(1), "1周")
+            p.holds("倒挂节次不应显示 DONE", rowStatusOf(dirtyInverted, LocalTime.of(12, 0)) != WidgetRowStatus.DONE)
+            for (c in courses) {
+                val s1 = rowStatusOf(c, now)
+                val s2 = rowStatusOf(c, LocalTime.of(23, 59))
+                val order = { st: WidgetRowStatus ->
+                    when (st) {
+                        WidgetRowStatus.UPCOMING -> 0
+                        WidgetRowStatus.ONGOING -> 1
+                        WidgetRowStatus.DONE -> 2
+                    }
+                }
+                p.holds("rowStatusOf 非单调", order(s1) <= order(s2))
+            }
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v4.5.9）：CourseSessions.sessionsOf 必须按 (课名, 教师) 精确分组，
+     * 教师为空绝不能把不同班的同名课合并。
+     */
+    @Test
+    fun courseSessionsGroupingInvariants() {
+        val p = Prop("CourseSessions 分组不变量")
+        val rnd = Random(459)
+        repeat(300) {
+            val courses = (0 until rnd.nextInt(1, 10)).map { i ->
+                Course(
+                    name = listOf("大学英语", "高数").random(rnd),
+                    teacher = listOf("", "张老师", "李老师").random(rnd),
+                    room = "6-10$i",
+                    dayOfWeek = rnd.nextInt(1, 8),
+                    startPeriod = rnd.nextInt(1, 10),
+                    endPeriod = 10,
+                    weeks = listOf(1, 2),
+                    weeksText = "1-2周",
+                )
+            }
+            val schedule = Schedule(SemesterInfo("", "", 18), schoolPeriodTimes, courses, 0L)
+            for (target in courses) {
+                val res = CourseSessions.sessionsOf(schedule, target)
+                if (target.teacher.isBlank()) {
+                    p.holds("空白教师不应合并：$res", res == listOf(target))
+                } else {
+                    val expected = courses.filter { it.name == target.name && it.teacher == target.teacher }
+                    p.holds("分组元素集合不等", res.size == expected.size && res.toSet() == expected.toSet())
+                    p.holds(
+                        "分组结果未排序",
+                        res == res.sortedWith(compareBy({ it.dayOfWeek }, { it.startPeriod }, { it.endPeriod }, { it.room })),
+                    )
+                }
+            }
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 历史 bug（v4.5.11）+ 几何不变量（v3.5.0）：
+     * - shortCourseName 幂等且非空；
+     * - wallpaperPanLimit 非负、scale==1 时至少有一轴紧贴（不留黑边）、随 scale 单调不减。
+     */
+    @Test
+    fun widgetShortNameAndWallpaperGeometryInvariants() {
+        val p = Prop("shortCourseName 幂等 + 壁纸几何约束")
+        val names = listOf(
+            "机械CAD/CAM-Solidworks", "体育Ⅰ（羽毛球）", "高等数学Ⅰ（上）",
+            "（重修）大学物理", "/实验", "C语言程序设计", "（仅括号）", "A/B/C",
+        )
+        for (name in names) {
+            val s1 = WidgetLayout.shortCourseName(name)
+            val s2 = WidgetLayout.shortCourseName(s1)
+            p.holds("非幂等: '$name' -> '$s1' -> '$s2'", s1 == s2)
+            p.holds("非空课名简化后变空: '$name'", s1.isNotBlank())
+        }
+
+        val rnd = Random(350)
+        repeat(400) {
+            val bw = rnd.nextInt(300, 1500).toFloat()
+            val bh = rnd.nextInt(600, 3200).toFloat()
+            val iw = rnd.nextInt(200, 4000).toFloat()
+            val ih = rnd.nextInt(200, 4000).toFloat()
+            val (lx1, ly1) = wallpaperPanLimit(bw, bh, iw, ih, 1f)
+            p.holds("scale=1 露边: ($lx1,$ly1)", lx1 >= 0f && ly1 >= 0f && minOf(lx1, ly1) <= 1e-5f)
+            val sA = 1f + rnd.nextFloat() * 2f
+            val sB = sA + rnd.nextFloat() * 3f
+            val (ax, ay) = wallpaperPanLimit(bw, bh, iw, ih, sA)
+            val (bx, by) = wallpaperPanLimit(bw, bh, iw, ih, sB)
+            p.holds("位移上限未随 scale 单调增长", bx + 1e-6f >= ax && by + 1e-6f >= ay)
+        }
+        assertNoViolations(p)
+    }
+
+    /**
+     * 形式化等价性验证：O(1) 位运算 rowIndexOf(p) 与原线性查表 schoolBigPeriods 对所有 p ∈ [-100, 100] 完全一致。
+     */
+    @Test
+    fun rowIndexOfMatchesSpecificationExhaustively() {
+        val p = Prop("rowIndexOf 形式化等价")
+        for (period in -100..100) {
+            val spec = schoolBigPeriods.firstOrNull { period in it.startPeriod..it.endPeriod }?.row
+                ?: if (period <= 1) 0 else schoolBigPeriods.last().row
+            val fast = rowIndexOf(period)
+            p.holds("period=$period fast=$fast spec=$spec", fast == spec)
         }
         assertNoViolations(p)
     }

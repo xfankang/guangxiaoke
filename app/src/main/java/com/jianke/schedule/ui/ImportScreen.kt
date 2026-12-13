@@ -184,6 +184,11 @@ fun ImportScreen(
     }
 
 
+    fun copyDiag(text: String, doneStatus: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("gxk", text))
+        status = doneStatus
+    }
     /** 诊断 dump 写盘挪后台：主线程只负责把内容交出来，不等磁盘。 */
     fun dumpAsync(name: String, content: String) {
         scope.launch(Dispatchers.IO) {
@@ -348,7 +353,8 @@ fun ImportScreen(
             // 页面上一行（一个大节）的真实像素高度：用来把格子高度换算成小节数。
             // 写死 50px 时，每行 2 小节的页面上跨 4 行的大课会被算成 6 小节，校验就永远对不上。
             val pageUnit = obj.optJSONObject("meta")?.optDouble("unit", 0.0) ?: 0.0
-            val result = ApiValidator.validate(obj.optJSONArray("page"), body, text, bigMode, pageUnit)
+            val pagePerRow = obj.optJSONObject("meta")?.optInt("perRow", 0) ?: 0
+            val result = ApiValidator.validate(obj.optJSONArray("page"), body, text, bigMode, pageUnit, pagePerRow)
             val report = ImportDiagnostics.apiReport(obj).trimEnd() + "\n\n校验结论：\n" + result.verdict
             dumpAsync("api_mismatch.txt", report)
             withContext(Dispatchers.Main) {
@@ -582,33 +588,19 @@ fun ImportScreen(
                     Column {
                         TextButton(
                             text = "复制页面结构",
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("gxk", lastRaw))
-                                status = "页面结构已复制"
-                            },
+                            onClick = { copyDiag(lastRaw, "页面结构已复制") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         TextButton(
                             text = "复制周次核对表",
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(
-                                    ClipData.newPlainText("gxk", ImportDiagnostics.weeksTable(importedCourses)),
-                                )
-                                status = "周次核对表已复制"
-                            },
+                            onClick = { copyDiag(ImportDiagnostics.weeksTable(importedCourses), "周次核对表已复制") },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         val probe = apiProbeRaw
                         if (probe != null) {
                             TextButton(
                                 text = "复制接口原始数据",
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("gxk", probe))
-                                    status = "接口原始数据已复制"
-                                },
+                                onClick = { copyDiag(probe, "接口原始数据已复制") },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -619,60 +611,33 @@ fun ImportScreen(
             val apiNote = apiReport
             // 接口诊断属于排查信息，普通用户不需要看到
             if (developerMode && apiNote != null) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Ui.Page)
-                        .padding(vertical = 8.dp),
-                    cornerRadius = Ui.CardCorner,
-                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                ) {
-                    Text(text = "直连接口没通过校验（已用页面解析，课表是对的）。把下面内容发给开发者可定位接口问题：")
-                    TextButton(
-                        text = "复制接口诊断",
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("gxk", apiNote))
-                            status = "接口诊断已复制"
-                        },
-                    )
-                    Text(
-                        text = apiNote.take(2000),
-                        style = MiuixTheme.textStyles.footnote2,
-                        modifier = Modifier
-                            .heightIn(max = 240.dp)
-                            .verticalScroll(rememberScrollState()),
-                    )
-                }
+                DiagnosticCard(
+                    heading = "直连接口没通过校验（已用页面解析，课表是对的）。把下面内容发给开发者可定位接口问题：",
+                    buttonText = "复制接口诊断",
+                    body = apiNote.take(2000),
+                    maxHeight = 240.dp,
+                    onCopy = { copyDiag(apiNote, "接口诊断已复制") },
+                )
             }
             val failed = failure
             if (failed != null) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Ui.Page)
-                        .padding(vertical = 8.dp),
-                    cornerRadius = Ui.CardCorner,
-                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                ) {
-                    if (developerMode) {
-                        Text(text = "没有解析出课程。把下面的内容复制发给开发者即可定位问题：")
-                        TextButton(
-                            text = "复制诊断信息",
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("gxk", failed))
-                                status = "已复制"
-                            },
-                        )
-                        Text(
-                            text = failed.take(3000),
-                            style = MiuixTheme.textStyles.footnote2,
-                            modifier = Modifier
-                                .heightIn(max = 420.dp)
-                                .verticalScroll(rememberScrollState()),
-                        )
-                    } else {
+                if (developerMode) {
+                    DiagnosticCard(
+                        heading = "没有解析出课程。把下面的内容复制发给开发者即可定位问题：",
+                        buttonText = "复制诊断信息",
+                        body = failed.take(3000),
+                        maxHeight = 420.dp,
+                        onCopy = { copyDiag(failed, "已复制") },
+                    )
+                } else {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Ui.Page)
+                            .padding(vertical = 8.dp),
+                        cornerRadius = Ui.CardCorner,
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                    ) {
                         Text(text = "导入没有完成")
                         Spacer(Modifier.height(6.dp))
                         Text(
@@ -937,5 +902,33 @@ fun ImportScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DiagnosticCard(
+    heading: String,
+    buttonText: String,
+    body: String,
+    maxHeight: androidx.compose.ui.unit.Dp,
+    onCopy: () -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Ui.Page)
+            .padding(vertical = 8.dp),
+        cornerRadius = Ui.CardCorner,
+        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Text(text = heading)
+        TextButton(text = buttonText, onClick = onCopy)
+        Text(
+            text = body,
+            style = MiuixTheme.textStyles.footnote2,
+            modifier = Modifier
+                .heightIn(max = maxHeight)
+                .verticalScroll(rememberScrollState()),
+        )
     }
 }

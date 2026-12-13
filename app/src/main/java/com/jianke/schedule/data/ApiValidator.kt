@@ -28,18 +28,36 @@ object ApiValidator {
     fun currentWeekOf(bodyText: String): Int = WeekParser.currentWeekOf(bodyText)
 
     /**
-     * 归一化要剔除的「噪音」字符：空白、全半角括号、常见标点与分隔符。
-     * 提到 object 级别只编译一次——它会按「页面每条课程 × 接口每条记录」调用。
-     */
-    private val NAME_NOISE = Regex("[\\s()（）\\[\\]【】·、,，.。\\-—_/\\\\]")
-
-    /**
      * 课程名归一化：忽略全半角括号、空格、标点差异。
      * 大写必须用 Locale.ROOT：默认 locale 下（如土耳其语）「i」会变成「İ」，
      * 而页面 JS 的 toUpperCase() 不区分 locale，两边会对不上。
+     * 单遍字符过滤，避免每次调用走正则引擎和中间字符串分配。
      */
-    fun normName(s: String): String =
-        s.replace(NAME_NOISE, "").uppercase(Locale.ROOT)
+    fun normName(s: String): String {
+        if (s.isEmpty()) return ""
+        val sb = StringBuilder(s.length)
+        for (i in 0 until s.length) {
+            val ch = s[i]
+            if (isNoiseChar(ch)) continue
+            sb.append(
+                when (ch) {
+                    in 'a'..'z' -> (ch.code - 32).toChar()
+                    in '\u0000'..'\u007F' -> ch
+                    else -> ch.toString().uppercase(Locale.ROOT)
+                },
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun isNoiseChar(ch: Char): Boolean {
+        if (ch.isWhitespace()) return true
+        return when (ch) {
+            '(', ')', '（', '）', '[', ']', '【', '】',
+            '·', '、', ',', '，', '.', '。', '-', '—', '_', '/', '\\' -> true
+            else -> false
+        }
+    }
 
     fun keyOf(c: Course): String =
         normName(c.name) + "|" + c.dayOfWeek + "|" + c.startPeriod + "|" + c.endPeriod
@@ -73,11 +91,12 @@ object ApiValidator {
         apiText: String,
         bigPeriodMode: Boolean = false,
         pageUnit: Double = 0.0,
+        pagePerRow: Int = 0,
     ): Result {
         val currentWeek = currentWeekOf(bodyText)
         if (currentWeek == 0) return Result(null, "没能从页面读出当前是第几周")
 
-        val pageCourses = MobileDomParser.parsePageCells(pageCells, pageUnit)
+        val pageCourses = MobileDomParser.parsePageCells(pageCells, pageUnit, pagePerRow)
         if (pageCourses.isEmpty()) return Result(null, "页面上没抓到课，无法作为校验基准")
 
         val all = ZfsoftParser.parseCourses(apiText, bigPeriodMode)

@@ -79,7 +79,10 @@ class BenchmarkTest {
 
         println("\n=== 真实规模基准（46 条记录，JSON " + json.length + " 字节）===")
         val results = linkedMapOf<String, Double>()
-        results["ScheduleCodec.decode"] = bench("ScheduleCodec.decode(46 条)") {
+        results["ScheduleCodec.decode(String)"] = bench("ScheduleCodec.decode(46 条, 流式)") {
+            ScheduleCodec.decode(json)
+        }
+        results["ScheduleCodec.decode(JSONObject)"] = bench("ScheduleCodec.decode(46 条, DOM)") {
             ScheduleCodec.decode(JSONObject(json))
         }
         results["ScheduleCodec.encode"] = bench("ScheduleCodec.encode(46 条)") {
@@ -103,7 +106,10 @@ class BenchmarkTest {
         results["CourseColors.of"] = bench("CourseColors.of") {
             CourseColors.of("机械CAD/CAM-Solidworks")
         }
-        results["parseWeeks"] = bench("ZfsoftParser.parseWeeks") {
+        results["ZfsoftParser.parsePeriods"] = bench("ZfsoftParser.parsePeriods") {
+            ZfsoftParser.parsePeriods("1-2节")
+        }
+        results["ZfsoftParser.parseWeeks"] = bench("ZfsoftParser.parseWeeks") {
             ZfsoftParser.parseWeeks("4-5周,7-9周(单),10-16周")
         }
         results["formatWeeks"] = bench("CourseSessions.formatWeeks") {
@@ -132,8 +138,8 @@ class BenchmarkTest {
         val smallJson = ScheduleCodec.encode(small)
         val bigJson = ScheduleCodec.encode(big)
 
-        val decodeSmall = bench("decode 46 条", 3000) { ScheduleCodec.decode(JSONObject(smallJson)) }
-        val decodeBig = bench("decode 4600 条", 300) { ScheduleCodec.decode(JSONObject(bigJson)) }
+        val decodeSmall = bench("decode 46 条(流式)", 3000) { ScheduleCodec.decode(smallJson) }
+        val decodeBig = bench("decode 4600 条(流式)", 300) { ScheduleCodec.decode(bigJson) }
         val ratio = decodeBig / decodeSmall
         println(String.format("  decode 规模 x100 -> 耗时 x%.1f（线性应 ≈100）", ratio))
         assertTrue("decode 疑似超线性：规模 x100 耗时 x${ratio}", ratio < 400.0)
@@ -144,7 +150,10 @@ class BenchmarkTest {
         val layoutBig = bench("layoutDay 50 门（同一天）", 2000) {
             layoutDay(big.courses.filter { it.dayOfWeek == 2 })
         }
-        println(String.format("  layoutDay 行数 x10 -> 耗时 x%.1f（O(n²) 应 ≈100）", layoutBig / layoutSmall))
+        val layoutHuge = bench("layoutDay 500 门（同一天）", 500) {
+            layoutDay(big.courses.take(500))
+        }
+        println(String.format("  layoutDay 行数 x10 -> 耗时 x%.1f，x100 -> x%.1f（线性 ≈10/100）", layoutBig / layoutSmall, layoutHuge / layoutSmall))
     }
 
     /** 小组件渲染链路的组合耗时：真机上每次刷新就这一串。 */

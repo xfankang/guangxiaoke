@@ -67,7 +67,11 @@ object MobileDomParser {
      * [unit] 是「一行（一个大节）的像素高度」，由调用方从整表量出来传入；
      * 传 0 时退回默认值（老版本探测数据没有行高）。
      */
-    fun parsePageCells(cells: org.json.JSONArray?, unit: Double = 0.0): List<Course> {
+    fun parsePageCells(
+        cells: org.json.JSONArray?,
+        unit: Double = 0.0,
+        perRowOverride: Int = 0,
+    ): List<Course> {
         if (cells == null) return emptyList()
         val pairs = ArrayList<Pair<Int, Int>>()
         for (i in 0 until cells.length()) {
@@ -75,7 +79,7 @@ object MobileDomParser {
             val q = c.optString("q").toIntOrNull() ?: continue
             pairs.add(c.optInt("p") to q)
         }
-        val perRow = periodsPerRowOf(pairs)
+        val perRow = if (perRowOverride in 1..2) perRowOverride else periodsPerRowOf(pairs)
         val effectiveUnit = if (unit > 10) unit else DEFAULT_UNIT
         val out = ArrayList<Course>()
         for (i in 0 until cells.length()) {
@@ -139,30 +143,42 @@ object MobileDomParser {
         val out = ArrayList<Course>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            val name = o.optString("n")
-            if (name.length < 2) continue
-            val weeks = ArrayList<Int>()
+            val name = o.optString("n").trim()
+            if (name.length < 2 || name == "null") continue
+            var weekMask = 0
             val w = o.optJSONArray("w")
             if (w != null) {
                 for (j in 0 until w.length()) {
                     val week = w.optInt(j)
                     // 脏周次（JS 侧漏网的「第99周」之类）不能进 Course.weeks，
                     // 否则会被 ScheduleBuilder 撑进学期总周数，课表多出一堆空周。
-                    if (week in 1..30) weeks.add(week)
+                    if (week in 1..30) weekMask = weekMask or (1 shl (week - 1))
+                }
+            }
+            val weeks = if (weekMask == 0) {
+                emptyList()
+            } else {
+                ArrayList<Int>(Integer.bitCount(weekMask)).apply {
+                    var m = weekMask
+                    while (m != 0) {
+                        add(Integer.numberOfTrailingZeros(m) + 1)
+                        m = m and (m - 1)
+                    }
                 }
             }
             val start = o.optInt("p", 1).takeIf { it in 1..15 } ?: continue
             val span = periodSpanOf(o.optDouble("h", 0.0), unit, perRow)
+            val rawRoom = o.optString("r").trim()
             out.add(
                 Course(
                     name = name,
                     teacher = "",
-                    room = o.optString("r"),
+                    room = if (rawRoom == "null") "" else rawRoom,
                     dayOfWeek = o.optInt("d", 1).coerceIn(1, 7),
                     startPeriod = start,
                     endPeriod = (start + span - 1).coerceAtMost(MAX_PERIOD),
                     // 与存储层 decode 的 distinct 行为对齐，保证内存态与落盘态一致
-                    weeks = weeks.distinct().sorted(),
+                    weeks = weeks,
                     weeksText = "",
                     color = parseColor(o.optString("col")),
                 ),

@@ -35,15 +35,17 @@ object UpdateChecker {
     /** 解析 latest release 的 JSON；格式不符返回 null。 */
     fun parse(json: String): AppRelease? = runCatching {
         val root = JSONObject(json)
-        val version = normalizeVersion(root.optString("tag_name"))
+        val rawTag = root.optString("tag_name")
+        if (rawTag == "null") return null
+        val version = normalizeVersion(rawTag)
         if (version.isBlank()) return null
-        val page = root.optString("html_url").ifBlank { FALLBACK_PAGE }
+        val page = root.optString("html_url").takeIf { it.isNotBlank() && it != "null" } ?: FALLBACK_PAGE
         val apk = root.optJSONArray("assets")?.let { assets ->
             (0 until assets.length())
                 .mapNotNull { assets.optJSONObject(it) }
                 .firstOrNull { it.optString("name").endsWith(".apk", ignoreCase = true) }
                 ?.optString("browser_download_url")
-                ?.takeIf { it.isNotBlank() }
+                ?.takeIf { it.isNotBlank() && it != "null" }
         }
         AppRelease(versionName = version, pageUrl = page, apkUrl = apk)
     }.getOrNull()
